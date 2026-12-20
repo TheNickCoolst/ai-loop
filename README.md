@@ -129,7 +129,7 @@ python3 autopr.py --repo /path/to/clone --patch change.patch --title "Fix typo"
 
 - Local tests run before the push. A red local test stops the pipeline; nothing is pushed.
 - The PR waits for the repo's CI checks (`gh pr checks`). Green → `gh pr merge --squash --delete-branch`. Red → the PR gets a comment and stays open (or closes with `--close-on-fail`).
-- `--no-merge` leaves a green PR open. `--dry-run` checks the plan without touching the remote. `--allow-no-checks` merges a repo without CI. `--timeout 900`, `--poll 10`.
+- `--no-merge` leaves a green PR open. `--dry-run` checks the plan without touching the remote. `--allow-no-checks` merges a repo without CI. `--timeout 900`, `--poll 10`, `--no-checks-wait 120` (seconds to wait before it gives up when no check appears; Actions can queue on busy runners).
 - Needs: `git`, `gh` logged in, and a workflow in the target repo that runs on `pull_request` (this repo has `.github/workflows/tests.yml`).
 - Exit code 0: merged, or green with `--no-merge`.
 

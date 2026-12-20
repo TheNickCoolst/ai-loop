@@ -17,7 +17,7 @@ Options:
   --close-on-fail          close the PR when CI fails (default: leave it open with a comment)
   --timeout 900            seconds to wait for CI checks (default 900)
   --poll 10                seconds between check polls (default 10)
-  --no-checks-wait 45      seconds to wait before giving up when no checks appear (default 45)
+  --no-checks-wait 120     seconds to wait before giving up when no checks appear (default 120)
   --allow-no-checks        merge even when the repo reports no checks (default: fail)
   --dry-run                print the plan, change nothing on the remote
   --json                   print a JSON summary at the end
@@ -115,7 +115,7 @@ def main():
     parser.add_argument("--close-on-fail", action="store_true", help="close the PR when CI fails")
     parser.add_argument("--timeout", type=int, default=900, help="seconds to wait for CI (default 900)")
     parser.add_argument("--poll", type=int, default=10, help="seconds between CI polls (default 10)")
-    parser.add_argument("--no-checks-wait", type=int, default=45, help="seconds to wait for the first check (default 45)")
+    parser.add_argument("--no-checks-wait", type=int, default=120, help="seconds to wait for the first check (default 120)")
     parser.add_argument("--allow-no-checks", action="store_true", help="merge even when no checks are reported")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     parser.add_argument("--json", action="store_true", help="print a JSON summary at the end")
