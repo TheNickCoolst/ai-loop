@@ -1,0 +1,139 @@
+# ai-loop — Blender build, check, render loop
+
+A small prototype for AI-built Blender models:
+
+1. A build script writes `bpy` code. It builds the model from primitives, bmesh and modifiers.
+2. `run.py` starts Blender headless. It runs the build script in an empty scene.
+3. `blender_harness.py` checks the mesh (watertight, loose parts, size, materials) and renders 4 views (front, right, back, iso).
+4. You (or a vision model) look at the renders and the warnings, then change the build script. Repeat.
+
+## Use
+
+```sh
+python3 ai-loop/run.py ai-loop/example_mug.py
+python3 ai-loop/run.py path/to/model.py --out /tmp/mug --res 512 --samples 16
+```
+
+Output in `ai-loop/out/<script name>/`:
+
+- `renders/front.png`, `right.png`, `back.png`, `iso.png`
+- `scene.blend`
+- `report.json`
+
+Exit code 0 means: the build script ran and all checks passed. Exit code 1 means: script error, crash or a failed check.
+
+## Build script contract
+
+- The script runs in an empty scene. It can call `bpy.ops.wm.read_factory_settings(use_empty=True)` to be safe when run on its own.
+- It creates mesh objects. Do not add cameras or lights; the harness adds its own.
+- Keep model size realistic (meters). A mug is about 1 unit tall, a chair about 1 unit tall.
+
+## Checks in `report.json`
+
+- `checks.watertight` — no non-manifold edges (no holes, no edges with more than 2 faces).
+- `checks.no_loose_vertices` — no vertices without edges.
+- `checks.has_mesh` — at least one mesh object exists.
+- `loose_parts` — number of separate closed shells. A mug with a separate handle has 2. This is a warning, not a failure.
+- `dimensions` — bounding box size in meters.
+- `warnings` — plain text hints for the AI or the human.
+
+## Automatic repair loop
+
+`loop.py` runs the build script, reads the report, changes the script and runs Blender again. It stops when all checks pass.
+
+```sh
+python3 ai-loop/loop.py ai-loop/example_open_plate.py
+```
+
+Fixers (`--fixer auto|rules|llm`):
+
+- `rules` — offline and free. It repairs three problems:
+  - open mesh → adds a Solidify modifier.
+  - loose vertices or zero-area faces → cleans the mesh with bmesh.
+  - wrong size → scales the model to `--target-size` (default 1.0 m).
+  It cannot repair a script error or a scene without a mesh. Then the loop stops with a message.
+- `llm` — any OpenAI-compatible endpoint. The model gets the current script, the report JSON and the mesh rules, and returns a complete new script.
+
+  ```sh
+  BLENDER_AI_LLM_URL=http://localhost:11434/v1 BLENDER_AI_LLM_MODEL=qwen2.5-coder \
+      python3 ai-loop/loop.py my_model.py --fixer llm
+  ```
+
+  Key (optional): `BLENDER_AI_LLM_KEY`. Works with a local Ollama server or any hosted OpenAI-compatible API. Without URL and model, `auto` falls back to `rules`.
+
+Options: `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--out <dir>`.
+
+Stop conditions: all checks pass, `--max-rounds` is reached, a round gives the same result as the round before, or the fixer has no fix.
+
+Output in `ai-loop/out/<script name>-loop/`:
+
+- `round_N/build.py`, `report.json`, `renders/`, `scene.blend` — one folder per round.
+- `final.py` — the last script (the passing one if the loop succeeded).
+- `history.json` — what failed, what the fixer did, and why the loop stopped.
+
+Exit code 0: a round passed all checks. Exit code 1: stopped without success.
+
+The original script is never changed.
+
+## Build from a text description
+
+`from_text.py` builds a model from a text description. It needs a language model.
+
+```sh
+BLENDER_AI_LLM_URL=http://localhost:11434/v1 BLENDER_AI_LLM_MODEL=qwen2.5-coder \
+    python3 ai-loop/from_text.py "a red mug with a handle"
+python3 ai-loop/from_text.py "a simple wooden chair" --out ai-loop/out/chair
+```
+
+Steps:
+
+1. The model gets the description and the mesh rules, and writes a build script (`start.py`). A reply without Python code is retried (3 tries).
+2. `loop.py` runs the script, checks the mesh, renders 4 views and repairs the script with the LLM until all checks pass or the loop stops. Every repair prompt contains the description, so fixes keep the goal.
+
+Options: `--out`, `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--llm-url`, `--llm-model`, `--llm-key`.
+
+Output: `start.py`, `request.txt`, `round_N/`, `final.py`, `history.json`.
+
+Exit code 0: a round passed all checks. Exit code 1: failed or stopped without success.
+
+### Local model with llama.cpp
+
+```sh
+llama-server -m ~/.cache/llm-models/qwen2.5-coder-14b/qwen2.5-coder-14b-instruct-q4_k_m.gguf \
+    --host 127.0.0.1 --port 8090 -c 8192 --alias qwen2.5-coder-14b &
+python3 ai-loop/from_text.py "a ceramic mug with a handle" \
+    --llm-url http://127.0.0.1:8090/v1 --llm-model qwen2.5-coder-14b
+```
+
+Test results with real models (December 2026, Apple M5 Pro):
+
+- Qwen2.5-Coder 7B (Q4_K_M): did not converge. It used Edit Mode operators and invented `bmesh.ops` names (`create_cylinder`, `create_torus`, `create_plane`).
+- Qwen2.5-Coder 14B (Q4_K_M): passed the checks for a mug and a table. The mug was hollow with an upright handle after one repair round. The table passed the checks but looked like a plain block (legs inside the tabletop): the checks see topology and size, not the look. A vision compare is needed for that.
+- Repair with the 14B model on `example_open_plate.py`: round 1 failed, the model closed the mesh, round 2 passed.
+
+Output: `start.py`, `request.txt`, `round_N/`, `final.py`, `history.json`.
+
+Exit code 0: a round passed all checks. Exit code 1: failed or stopped without success.
+
+## Automatic PRs: test, then merge on green
+
+`autopr.py` takes a change in a GitHub repo clone and runs the whole PR flow: new branch, local tests, commit, push, `gh pr create`, wait for the CI checks, and squash-merge only when every check is green.
+
+```sh
+# in a clone of the repo, with uncommitted changes:
+python3 autopr.py --repo /path/to/clone --title "Add rule fixer test" --body "Covers the rules fixer."
+
+# or with a patch file:
+python3 autopr.py --repo /path/to/clone --patch change.patch --title "Fix typo"
+```
+
+- Local tests run before the push. A red local test stops the pipeline; nothing is pushed.
+- The PR waits for the repo's CI checks (`gh pr checks`). Green → `gh pr merge --squash --delete-branch`. Red → the PR gets a comment and stays open (or closes with `--close-on-fail`).
+- `--no-merge` leaves a green PR open. `--dry-run` checks the plan without touching the remote. `--allow-no-checks` merges a repo without CI. `--timeout 900`, `--poll 10`.
+- Needs: `git`, `gh` logged in, and a workflow in the target repo that runs on `pull_request` (this repo has `.github/workflows/tests.yml`).
+- Exit code 0: merged, or green with `--no-merge`.
+
+## What is not in the prototype yet
+
+- The LLM fixer does not see the renders. A vision model that compares renders with a reference is the next step.
+- No image compare against a reference (VLM judge). Add it by sending the renders plus a prompt to a vision model.
