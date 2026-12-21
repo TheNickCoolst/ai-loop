@@ -22,6 +22,12 @@ import bmesh
 import bpy
 from mathutils import Vector
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import geometry_diag  # noqa: E402
+
 MARK_BEGIN = "===BLENDER_AI_REPORT_BEGIN==="
 MARK_END = "===BLENDER_AI_REPORT_END==="
 
@@ -40,6 +46,7 @@ def analyze_scene():
     bb_max = Vector((-1e18, -1e18, -1e18))
     names = []
     seen_co = False
+    shells = []
 
     for obj in objs:
         names.append(obj.name)
@@ -51,13 +58,15 @@ def analyze_scene():
             total_verts += len(bm.verts)
             total_faces += len(bm.faces)
             total_tris += sum(max(0, len(f.verts) - 2) for f in bm.faces)
+            mw = evaluated.matrix_world
 
             non_manifold_edges += sum(1 for e in bm.edges if not e.is_manifold)
             boundary_edges += sum(1 for e in bm.edges if e.is_boundary)
             loose_verts += sum(1 for v in bm.verts if not v.link_edges)
             degenerate_faces += sum(1 for f in bm.faces if f.calc_area() < 1e-10)
 
-            # Count separate shells (connected components of vertices).
+            # Count separate shells (connected components of vertices) and
+            # record the world-space bounding box of each shell.
             visited = set()
             for v in bm.verts:
                 if v.index in visited:
@@ -65,18 +74,30 @@ def analyze_scene():
                 stack = [v]
                 visited.add(v.index)
                 part_size = 0
+                part_min = [1e18, 1e18, 1e18]
+                part_max = [-1e18, -1e18, -1e18]
                 while stack:
                     cur = stack.pop()
                     part_size += 1
+                    w = mw @ cur.co
+                    for axis in range(3):
+                        if w[axis] < part_min[axis]:
+                            part_min[axis] = w[axis]
+                        if w[axis] > part_max[axis]:
+                            part_max[axis] = w[axis]
                     for e in cur.link_edges:
                         other = e.other_vert(cur)
                         if other.index not in visited:
                             visited.add(other.index)
                             stack.append(other)
                 if part_size > 0:
+                    shells.append({
+                        "name": f"{obj.name}.{loose_parts}",
+                        "bbox_min": part_min,
+                        "bbox_max": part_max,
+                    })
                     loose_parts += 1
 
-            mw = evaluated.matrix_world
             for v in bm.verts:
                 w = mw @ v.co
                 bb_min.x = min(bb_min.x, w.x); bb_min.y = min(bb_min.y, w.y); bb_min.z = min(bb_min.z, w.z)
@@ -98,6 +119,8 @@ def analyze_scene():
     else:
         bb_min = bb_max = size = Vector((0.0, 0.0, 0.0))
 
+    layout = geometry_diag.diagnose(bb_min, bb_max, shells)
+
     warnings = []
     if not objs:
         warnings.append("build script created no mesh objects")
@@ -114,11 +137,14 @@ def analyze_scene():
         warnings.append("model is very large (> 100 m)")
     if loose_parts > len(objs) and len(objs) > 0:
         warnings.append(f"model has {loose_parts} separate shells for {len(objs)} objects")
+    if objs:
+        warnings += geometry_diag.layout_warnings(layout)
 
     checks = {
         "has_mesh": bool(objs),
         "watertight": bool(objs) and non_manifold_edges == 0,
         "no_loose_vertices": loose_verts == 0,
+        "on_ground": bool(objs) and layout["on_ground"],
     }
     return {
         "objects": names,
@@ -134,6 +160,7 @@ def analyze_scene():
         "bbox_min": [round(x, 4) for x in bb_min],
         "bbox_max": [round(x, 4) for x in bb_max],
         "dimensions": [round(x, 4) for x in size],
+        "layout": layout,
         "checks": checks,
         "warnings": warnings,
     }
