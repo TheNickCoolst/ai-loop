@@ -1,0 +1,76 @@
+"""Consistency checks: README flags match --help, examples stay clean."""
+
+import ast
+import glob
+import os
+import re
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+FLAG_RE = re.compile(r"--[a-z][a-z0-9-]*")
+EXTERNAL_FLAGS = {"--alias", "--delete-branch", "--host", "--port", "--python-exit-code", "--squash"}
+CLI_SCRIPTS = ["run.py", "loop.py", "from_text.py", "batch_preflight.py", "autopr.py", "judge.py"]
+
+
+def _read(name):
+    with open(os.path.join(ROOT, name), encoding="utf-8") as handle:
+        return handle.read()
+
+
+class HelpFlagConsistencyTests(unittest.TestCase):
+    def test_readme_flags_match_help_flags(self):
+        readme_flags = set(FLAG_RE.findall(_read("README.md")))
+        helped_flags = set()
+        for name in CLI_SCRIPTS:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(ROOT, name), "--help"],
+                capture_output=True, text=True, errors="replace", timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"{name} --help failed: {proc.stderr}")
+            flags = set(FLAG_RE.findall(proc.stdout + proc.stderr)) - {"--help"}
+            self.assertTrue(flags, f"{name} --help lists no flags")
+            helped_flags |= flags
+        documented = readme_flags - EXTERNAL_FLAGS
+        missing_in_help = sorted(documented - helped_flags)
+        missing_in_readme = sorted(helped_flags - readme_flags)
+        self.assertEqual(missing_in_help, [], "README documents flags that --help does not list")
+        self.assertEqual(missing_in_readme, [], "--help lists flags that the README does not document")
+
+    def test_external_flags_are_real_readme_examples(self):
+        readme = _read("README.md")
+        for flag in sorted(EXTERNAL_FLAGS):
+            self.assertIn(flag, readme)
+
+
+class ExampleConsistencyTests(unittest.TestCase):
+    def test_examples_compile_and_stay_clean(self):
+        paths = sorted(glob.glob(os.path.join(ROOT, "example_*.py")))
+        self.assertEqual(len(paths), 4, "expected four example_*.py scripts")
+        readme = _read("README.md")
+        for path in paths:
+            name = os.path.basename(path)
+            with self.subTest(example=name):
+                text = _read(name)
+                compile(text, path, "exec")
+                tree = ast.parse(text, filename=path)
+                self.assertTrue(ast.get_docstring(tree), f"{name} has no docstring")
+                self.assertIn("import bpy", text)
+                self.assertIn("read_factory_settings(use_empty=True)", text)
+                self.assertNotIn("\t", text)
+                self.assertTrue(text.endswith("\n"), f"{name} has no final newline")
+                self.assertNotRegex(text, r"(?i)\b(TODO|FIXME|XXX)\b")
+                self.assertNotRegex(text, r"except\s*:")
+                self.assertIn(name, readme, f"{name} is not listed in README.md")
+
+    def test_readme_mentions_only_existing_examples(self):
+        on_disk = {os.path.basename(path) for path in glob.glob(os.path.join(ROOT, "example_*.py"))}
+        mentioned = set(re.findall(r"example_[a-z0-9_]+\.py", _read("README.md")))
+        self.assertEqual(mentioned, on_disk)
+
+
+if __name__ == "__main__":
+    unittest.main()

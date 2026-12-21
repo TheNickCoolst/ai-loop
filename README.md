@@ -13,7 +13,10 @@ A small prototype for AI-built Blender models:
 python3 ai-loop/run.py ai-loop/example_mug.py
 python3 ai-loop/run.py path/to/model.py --out /tmp/mug --res 512 --samples 16
 python3 ai-loop/run.py path/to/model.py --diagnose-only   # compact pre-flight JSON only
+python3 ai-loop/run.py path/to/model.py --json            # one clean JSON summary
 ```
+
+Options for `run.py`: `--out <dir>`, `--blender <path>`, `--res 512`, `--samples 16`, `--timeout 300`, `--diagnose-only`, `--json`.
 
 Example scripts: `example_mug.py`, `example_open_plate.py`, `example_table.py` and `example_chair.py`. The table (tabletop + four legs) and the chair (seat + four legs + backrest) are clean multi-part reference models: grounded, upright and connected, with no overlaps.
 
@@ -23,7 +26,7 @@ Output in `ai-loop/out/<script name>/`:
 - `scene.blend`
 - `report.json`
 
-Exit code 0 means: the build script ran and all checks passed. Exit code 1 means: script error, crash or a failed check.
+Exit code 0 means: the build script ran, the report is valid and all checks passed, and Blender exited with 0. Exit code 1 means: script error, crash, timeout, a failed check, a broken or missing report, a report that could not be written, or a non-zero Blender exit code. `run.py` removes an old `report.json` before the run, checks that the report JSON is an object, and passes `--python-exit-code 1` to Blender. `--json` prints one clean JSON summary on stdout (with `failed`, `checks`, `error`, `layout`, `blender_returncode`); failures and broken reports stay valid JSON. `--diagnose-only` also prints JSON on failures.
 
 ## Build script contract
 
@@ -85,7 +88,7 @@ Fixers (`--fixer auto|rules|llm`):
 
   Key (optional): `BLENDER_AI_LLM_KEY`. Works with a local Ollama server or any hosted OpenAI-compatible API. Without URL and model, `auto` falls back to `rules`.
 
-Options: `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--out <dir>`.
+Options: `--max-rounds 5`, `--target-size 1.0`, `--task "<text>"`, `--res 512`, `--samples 16`, `--timeout 300`, `--out <dir>`, `--fixer auto|rules|llm`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--diagnose-only`.
 
 Stop conditions: all checks pass, `--max-rounds` is reached, a round gives the same result as the round before, or the fixer has no fix.
 
@@ -122,6 +125,8 @@ python3 ai-loop/batch_preflight.py                          # all ai-loop/exampl
 python3 ai-loop/batch_preflight.py "my_models/*.py" --jobs 4 --json --out ai-loop/out/preflight
 ```
 
+Options for `batch_preflight.py`: `--out <dir>`, `--res 128`, `--samples 4`, `--timeout 300`, `--jobs N`, `--blender <path>`, `--json`. `--diagnose-only` is passed through to `run.py`.
+
 `batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. `--jobs N` checks up to N scripts at the same time (default 1) and keeps the input order in the summary. The JSON summary has `stage`, `ok`, `count`, `passed`, `jobs`, `failed` (script, failed checks, error when present) and one full result object per script. A timeout, broken JSON, missing interpreter (`OSError`) or an unexpected worker exception becomes a failed result for that script and does not stop the batch. Exit code 0 when every script passes, 1 when one fails or nothing matched. `run.py` finds Blender via `--blender`, `BLENDER_BIN`, `Blender.app` next to `ai-loop/`, `/Applications/Blender.app` or `blender` in `PATH`.
 
 `tests/test_batch_preflight.py` covers globs, timeouts, broken JSON, missing interpreters, worker exceptions, parallel `--jobs` (barrier test, mixed pass/fail/timeout, order preservation), CLI validation, empty matches and exit codes with a mocked subprocess, plus real Blender smoke tests on `example_table.py` and all four examples with `--jobs 4`; they are skipped when no Blender binary is found.
@@ -131,6 +136,8 @@ CLI limits are validated in a shared `cli_util.py` (`require_positive`, `require
 In `blender_harness.py`, world/engine/sample setup catches specific Blender exceptions and records a warning in the report instead of hiding it; a failure in build, analyze, render or save records a structured `error_stage` and `error_type` next to the traceback. `tests/test_harness_units.py` covers these paths offline with fake bpy modules, and the real Blender tests check the error stages.
 
 Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw JSON with trailing commas, normalizes `matches` strings and clamps scores to 0..10 (invalid scores become 0); `judge_renders` returns an `error` field for unreadable render paths, timeouts, HTTP errors and broken reply bodies (`tests/test_judge.py`). `llm_client.chat_completion` checks that config has a URL and model and retries timeouts and `http.client` protocol errors (`tests/test_modules.py`). `from_text.py` exits with a clear message when the output folder cannot be created. `geometry_diag.py` skips malformed shells and sanitizes non-finite or inverted bounding boxes so the layout report stays valid JSON (`tests/test_edges.py`).
+
+`tests/test_consistency.py` checks that every long flag in this README exists in a script help output and that every help flag is documented here (external tool flags such as `llama-server --host` and `gh pr merge --squash` are excluded). It also checks that all `example_*.py` files compile, carry a docstring and `import bpy`, avoid TODO/FIXME markers and bare `except:`, and are listed in this README.
 
 `tests/test_run.py` covers `run.py` itself: `find_blender` lookup order, `parse_report`, `print_summary`, `--diagnose-only`, timeout and error handling, and exit codes. Its real Blender test runs `loop.py --fixer rules` on an open, floating plane script and checks that round 2 passes and `final.py` also passes `run.py`; it is skipped when no Blender binary is found.
 
@@ -150,7 +157,7 @@ Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw
 
 `from_text.py` builds a model from a text description. It needs a language model. The first prompt asks for a correct layout (stands on Z = 0, right way up, no floating part). The repair loop passes the measured layout facts and the vision judge to every round: `tests/test_e2e.py` runs this full cycle against a local fake OpenAI server (text LLM + vision judge, Blender mocked) from a broken layout in round 1 to a passing model in round 2.
 
-The vision judge (`judge.py`, used by `loop.py --judge-model` and `from_text.py`) gets the measured layout facts with the prompt when a report is available: `on_ground`, `upright`, `connected`, the floating parts with their move hint and the number of overlapping part pairs. The prompt says to trust these numbers over a guess from the image, so the judge does not claim a floating or upside-down model looks fine. `judge.py --report report.json` passes the layout facts on the command line.
+The vision judge (`judge.py`, used by `loop.py --judge-model` and `from_text.py`) gets the measured layout facts with the prompt when a report is available: `on_ground`, `upright`, `connected`, the floating parts with their move hint and the number of overlapping part pairs. The prompt says to trust these numbers over a guess from the image, so the judge does not claim a floating or upside-down model looks fine. `judge.py --report report.json` passes the layout facts on the command line. Options: `--url`, `--model`, `--key`, `--report`.
 
 
 ```sh
@@ -164,7 +171,7 @@ Steps:
 1. The model gets the description and the mesh rules, and writes a build script (`start.py`). A reply without Python code is retried (3 tries).
 2. `loop.py` runs the script, checks the mesh, renders 4 views and repairs the script with the LLM until all checks pass or the loop stops. Every repair prompt contains the description, so fixes keep the goal.
 
-Options: `--out`, `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--llm-url`, `--llm-model`, `--llm-key`.
+Options: `--out`, `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--timeout 300`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`.
 
 Output: `start.py`, `request.txt`, `round_N/`, `final.py`, `history.json`.
 
@@ -204,6 +211,9 @@ python3 autopr.py --repo /path/to/clone --patch change.patch --title "Fix typo"
 - Local tests run before the push. A red local test stops the pipeline; nothing is pushed.
 - The PR waits for the repo's CI checks (`gh pr checks`). Green → `gh pr merge --squash --delete-branch`. Red → the PR gets a comment and stays open (or closes with `--close-on-fail`).
 - `--no-merge` leaves a green PR open. `--dry-run` checks the plan without touching the remote. `--allow-no-checks` merges a repo without CI. `--timeout 900`, `--poll 10`, `--no-checks-wait 120` (seconds to wait before it gives up when no check appears; Actions can queue on busy runners).
+- `--json` prints one clean JSON summary on stdout; progress lines go to stderr. A failed local test, a failed patch or `--dry-run` discards the temporary local branch. Missing binaries (`git`, `gh`), malformed `gh pr checks` output, a CI poll error and invalid `--timeout`/`--poll`/`--no-checks-wait`/`--title` values end with a clear message or JSON failure.
+
+Options: `--repo <path>`, `--title "<text>"`, `--body "<text>"`, `--base main`, `--branch <name>`, `--patch <file>`, `--test "<cmd>"`, `--skip-local-test`, `--no-merge`, `--close-on-fail`, `--timeout 900`, `--poll 10`, `--no-checks-wait 120`, `--allow-no-checks`, `--dry-run`, `--json`.
 - Needs: `git`, `gh` logged in, and a workflow in the target repo that runs on `pull_request` (this repo has `.github/workflows/tests.yml`).
 - Exit code 0: merged, or green with `--no-merge`.
 

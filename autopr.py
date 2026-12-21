@@ -48,7 +48,10 @@ OK_BUCKETS = ("pass", "skipping")
 
 
 def run(cmd, cwd, check=True):
-    proc = subprocess.run(cmd, cwd=cwd, text=True, errors="replace", capture_output=True)
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, text=True, errors="replace", capture_output=True)
+    except OSError as exc:
+        raise RuntimeError(f"could not start command: {' '.join(cmd)}: {exc}") from exc
     if check and proc.returncode != 0:
         tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{tail}")
@@ -77,14 +80,17 @@ def poll_checks(pr, timeout, poll, no_checks_wait):
         proc = gh(["pr", "checks", str(pr), "--json", "name,state,bucket"], None, check=False)
         raw = (proc.stdout or "").strip()
         try:
-            checks = json.loads(raw) if raw else []
+            parsed = json.loads(raw) if raw else []
         except json.JSONDecodeError:
-            checks = []
-        buckets = [c.get("bucket", "pending") for c in checks]
+            parsed = []
+        checks = [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+        buckets = [c.get("bucket") or "pending" for c in checks]
         if checks and not any(b == "pending" for b in buckets):
             failed = [c for c in checks if c.get("bucket") in FAIL_BUCKETS]
             if failed:
-                names = ", ".join(f"{c['name']}={c.get('state', c.get('bucket'))}" for c in failed)
+                names = ", ".join(
+                    f"{c.get('name', 'check')}={c.get('state', c.get('bucket'))}" for c in failed
+                )
                 return False, checks, f"CI checks failed: {names}"
             if not any(b in OK_BUCKETS for b in buckets):
                 return False, checks, "no CI check passed"
@@ -98,6 +104,15 @@ def poll_checks(pr, timeout, poll, no_checks_wait):
                 "(does the repo have a workflow that runs on pull_request?)"
             )
         time.sleep(poll)
+
+
+def discard_branch(repo, branch, base):
+    """Return to the base branch and delete a local branch that was never pushed."""
+    try:
+        run(["git", "checkout", f"origin/{base}"], repo, check=False)
+        run(["git", "branch", "-D", branch], repo, check=False)
+    except RuntimeError:
+        pass
 
 
 def main():
@@ -120,18 +135,32 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     parser.add_argument("--json", action="store_true", help="print a JSON summary at the end")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be greater than 0")
+    if args.poll < 0:
+        parser.error("--poll must be 0 or greater")
+    if args.no_checks_wait < 0:
+        parser.error("--no-checks-wait must be 0 or greater")
+    if not args.title.strip():
+        parser.error("--title must not be empty")
 
     repo = os.path.abspath(args.repo)
     summary = {"repo": repo, "step": "init", "ok": False, "pr_url": None, "pr_number": None,
                "merged": False, "checks": [], "message": ""}
 
+    def progress(message):
+        print(message, file=sys.stderr if args.json else sys.stdout, flush=True)
+
     def finish(code, step, message):
         summary["step"] = step
         summary["ok"] = code == 0
         summary["message"] = message
-        print(("OK: " if code == 0 else "FAIL: ") + message, flush=True)
+        line = ("OK: " if code == 0 else "FAIL: ") + message
         if args.json:
+            print(line, file=sys.stderr, flush=True)
             print(json.dumps(summary, indent=2), flush=True)
+        else:
+            print(line, flush=True)
         return code
 
     # --- 1. checks -----------------------------------------------------
@@ -155,14 +184,18 @@ def main():
     summary["title"] = args.title
 
     # --- 2. branch and change -----------------------------------------
+    branch_created = False
     try:
         run(["git", "fetch", "origin"], repo)
         if run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], repo, check=False).returncode == 0:
             return finish(1, "branch", f"branch already exists: {branch}")
         run(["git", "checkout", "-b", branch, f"origin/{args.base}"], repo)
+        branch_created = True
         if args.patch:
             run(["git", "apply", os.path.abspath(args.patch)], repo)
     except RuntimeError as exc:
+        if branch_created:
+            discard_branch(repo, branch, args.base)
         return finish(1, "branch", str(exc))
 
     # --- 3. local tests -----------------------------------------------
@@ -171,22 +204,22 @@ def main():
             proc = subprocess.run(args.test, shell=True, cwd=repo, text=True, errors="replace", capture_output=True)
             if proc.returncode != 0:
                 tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
+                discard_branch(repo, branch, args.base)
                 return finish(1, "local test", f"local tests failed, nothing was pushed:\n{tail}")
         except OSError as exc:
+            discard_branch(repo, branch, args.base)
             return finish(1, "local test", f"could not run the test command: {exc}")
-    print(f"Local tests passed: {args.test}", flush=True)
+    progress(f"Local tests passed: {args.test}")
 
     if args.dry_run:
-        run(["git", "checkout", f"origin/{args.base}"], repo, check=False)
-        run(["git", "branch", "-D", branch], repo, check=False)
+        discard_branch(repo, branch, args.base)
         return finish(0, "dry-run", "plan is valid; no commit, push or PR was made")
 
     # --- 4. commit, push, PR ------------------------------------------
     try:
         run(["git", "add", "-A"], repo)
         if not run(["git", "status", "--porcelain"], repo).stdout.strip():
-            run(["git", "checkout", f"origin/{args.base}"], repo, check=False)
-            run(["git", "branch", "-D", branch], repo, check=False)
+            discard_branch(repo, branch, args.base)
             return finish(1, "commit", "the change is empty after local tests")
         message = args.title + ("\n\n" + args.body if args.body else "")
         run(["git", "commit", "-m", message], repo)
@@ -199,12 +232,15 @@ def main():
             raise RuntimeError(f"could not read the PR number from: {pr_url}")
         summary["pr_url"] = pr_url
         summary["pr_number"] = pr_number
-        print(f"PR opened: {pr_url}", flush=True)
+        progress(f"PR opened: {pr_url}")
     except RuntimeError as exc:
         return finish(1, "pr", str(exc))
 
     # --- 5. wait for CI -----------------------------------------------
-    ok, checks, message = poll_checks(pr_number, args.timeout, args.poll, args.no_checks_wait)
+    try:
+        ok, checks, message = poll_checks(pr_number, args.timeout, args.poll, args.no_checks_wait)
+    except RuntimeError as exc:
+        return finish(1, "ci", f"could not read CI checks: {exc}")
     summary["checks"] = checks
     if not ok and not checks and args.allow_no_checks and "no CI checks appeared" in message:
         ok = True
