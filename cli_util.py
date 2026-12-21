@@ -5,6 +5,9 @@ import json
 import math
 from datetime import datetime, timezone
 
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
 
 def _flag(name):
     return "--" + name.replace("_", "-")
@@ -24,6 +27,18 @@ def finite_number(value, default=0.0):
     """Return a finite float, or `default` for missing/non-finite values."""
     number = _finite_number(value)
     return default if number is None else number
+
+
+def png_problem(raw):
+    """Return None for a complete PNG, else a short reason (empty, not a PNG, damaged)."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return "empty"
+    data = bytes(raw)
+    if not data.startswith(PNG_MAGIC):
+        return "not a PNG"
+    if b"IHDR" not in data[8:33] or not data.endswith(PNG_END):
+        return "damaged or truncated"
+    return None
 
 
 def retry_after_seconds(exc, default=None, max_seconds=60.0):

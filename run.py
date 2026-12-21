@@ -18,6 +18,7 @@ Blender exited with a non-zero code, or the report could not be written.
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -49,6 +50,117 @@ def find_blender(explicit):
         if path and os.path.exists(path):
             return path
     raise SystemExit("Blender not found. Pass --blender /path/to/blender or set BLENDER_BIN.")
+
+
+def _terminate_process(proc, grace=1.0):
+    """Stop a Blender process and its process group, then force kill if needed."""
+    if proc.poll() is not None:
+        return proc.returncode
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+    return proc.returncode
+
+
+def _run_blender_process(cmd, timeout):
+    """Run Blender in its own process group and kill the whole group on timeout."""
+    kwargs = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "errors": "replace",
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except UnicodeError as exc:
+        return None, "", f"could not decode Blender output: {exc}", False
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return None, "", f"could not start Blender: {exc}", False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        output = _as_text(stdout) + "\n" + _as_text(stderr)
+        return proc.returncode, output, None, False
+    except subprocess.TimeoutExpired as exc:
+        partial_out = _as_text(exc.output)
+        partial_err = _as_text(exc.stderr)
+        returncode = _terminate_process(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+            partial_out = _as_text(stdout) if stdout else partial_out
+            partial_err = _as_text(stderr) if stderr else partial_err
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass
+        output = partial_out + "\n" + partial_err
+        error = f"Blender timed out after {timeout}s, killed (exit code {returncode})"
+        return returncode, output, error, True
+    except UnicodeError as exc:
+        _terminate_process(proc)
+        return None, "", f"could not decode Blender output: {exc}", False
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _terminate_process(proc)
+        return None, "", f"could not start Blender: {exc}", False
+
+
+def _cleanup_incomplete_renders(out_dir):
+    """Remove PNG files that are empty, not a PNG, or truncated."""
+    renders_dir = os.path.join(out_dir, "renders")
+    if not os.path.isdir(renders_dir):
+        return []
+    try:
+        names = sorted(os.listdir(renders_dir))
+    except OSError:
+        return []
+    removed = []
+    for name in names:
+        if not name.lower().endswith(".png"):
+            continue
+        path = os.path.join(renders_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            continue
+        if cli_util.png_problem(raw) is not None:
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                pass
+    return removed
 
 
 def parse_report(output):
@@ -131,7 +243,7 @@ def _error_summary(script, out_dir, error, returncode):
     }
 
 
-def _preflight_error(script, out_dir, error):
+def _preflight_error(script, out_dir, error, returncode=None):
     return {
         "stage": "preflight",
         "script": script,
@@ -143,6 +255,7 @@ def _preflight_error(script, out_dir, error):
         "warnings": [],
         "error": error,
         "dimensions": [],
+        "blender_returncode": returncode,
     }
 
 
@@ -235,7 +348,7 @@ def main():
 
     def fail(message, returncode=None):
         if args.diagnose_only:
-            _print_json(_preflight_error(script, out_dir, message))
+            _print_json(_preflight_error(script, out_dir, message, returncode))
         elif args.json:
             _print_json(_error_summary(script, out_dir, message, returncode))
         else:
@@ -279,22 +392,19 @@ def main():
         "--python", harness, "--", script, out_dir, str(args.res), str(args.samples),
     ]
     start = time.time()
-    returncode = None
-    output = ""
-    start_error = None
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=args.timeout)
-        returncode = proc.returncode
-        output = _as_text(proc.stdout) + "\n" + _as_text(proc.stderr)
-    except subprocess.TimeoutExpired as exc:
-        output = _as_text(exc.stdout) + "\n" + _as_text(exc.stderr)
-        start_error = f"Blender timed out after {args.timeout}s"
-    except UnicodeError as exc:
-        start_error = f"could not decode Blender output: {exc}"
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        start_error = f"could not start Blender: {exc}"
-
-    report = parse_report(output)
+    returncode, output, start_error, timed_out = _run_blender_process(cmd, args.timeout)
+    if timed_out:
+        removed = _cleanup_incomplete_renders(out_dir)
+        if removed:
+            start_error += f"; removed {len(removed)} incomplete render file(s)"
+        try:
+            if os.path.exists(report_path):
+                os.remove(report_path)
+        except OSError:
+            pass
+        report = None
+    else:
+        report = parse_report(output)
     if report is None:
         detail = start_error or (
             f"Blender exit code {returncode}" if returncode not in (None, 0) else "broken or missing report"

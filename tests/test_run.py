@@ -10,9 +10,11 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -50,6 +52,32 @@ def _find_blender():
 
 
 BLENDER = _find_blender()
+
+FAKE_HANGING_BLENDER = """#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+import time
+
+out_dir = sys.argv[sys.argv.index("--") + 2]
+renders = os.path.join(out_dir, "renders")
+os.makedirs(renders, exist_ok=True)
+with open(os.path.join(renders, "front.png"), "wb") as handle:
+    handle.write(b"\\x89PNG\\r\\n\\x1a\\npartial")
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open(os.path.join(out_dir, "child.pid"), "w", encoding="utf-8") as handle:
+    handle.write(str(child.pid))
+sys.stdout.write("rendering front view...\\n")
+sys.stdout.flush()
+time.sleep(30)
+"""
+
+
+def _write_executable(path, text):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(path, 0o755)
+
 
 FLOATING_OPEN_SCRIPT = """import bmesh
 import bpy
@@ -298,11 +326,15 @@ class MainTests(unittest.TestCase):
             handle.write(SCRIPT)
         self.out = os.path.join(self.tmp.name, "out")
 
-    def _run(self, argv, *, report=None, stdout="", stderr="", returncode=0, side_effect=None):
+    def _run(self, argv, *, report=None, stdout="", stderr="", returncode=0, side_effect=None,
+             communicate_exc=None):
+        fake_proc = None
         if side_effect is None:
             stdout = _output(report) if report is not None else stdout
-        fake = mock.Mock(stdout=stdout, stderr=stderr, returncode=returncode)
-        patched = mock.patch.object(run.subprocess, "run", side_effect=side_effect, return_value=fake)
+            fake_proc = _FakeProcess(stdout, stderr, returncode, communicate_exc)
+            patched = mock.patch.object(run.subprocess, "Popen", return_value=fake_proc)
+        else:
+            patched = mock.patch.object(run.subprocess, "Popen", side_effect=side_effect)
         with patched as fake_run, \
              mock.patch.object(run, "find_blender", return_value="/bin/blender"), \
              mock.patch.object(run.sys, "argv", ["run.py"] + argv), \
@@ -312,6 +344,7 @@ class MainTests(unittest.TestCase):
                 code = run.main()
             except SystemExit as exc:
                 code = exc
+        fake_run.process = fake_proc
         return code, out.getvalue(), err.getvalue(), fake_run
 
     def test_success_returns_zero_writes_report_and_builds_command(self):
@@ -332,7 +365,8 @@ class MainTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--python") + 1], os.path.join(run.HERE, "blender_harness.py"))
         separator = cmd.index("--")
         self.assertEqual(cmd[separator + 1:], [self.script, self.out, "64", "2"])
-        self.assertEqual(kwargs["timeout"], 90)
+        self.assertTrue(kwargs.get("start_new_session"))
+        self.assertEqual(fake_run.process.communicate_timeout, 90)
         self.assertEqual(cmd[cmd.index("--python-exit-code") + 1], "1")
 
     def test_failed_check_returns_one_and_keeps_report(self):
@@ -380,12 +414,16 @@ class MainTests(unittest.TestCase):
     def test_timeout_is_reported_and_returns_one(self):
         exc = subprocess.TimeoutExpired(cmd="blender", timeout=5, output="partial log", stderr="some err")
         code, out, err, fake_run = self._run(
-            [self.script, "--out", self.out, "--timeout", "5"], side_effect=exc,
+            [self.script, "--out", self.out, "--timeout", "5"], communicate_exc=exc,
         )
         self.assertEqual(code, 1)
         self.assertIn("partial log", err)
         self.assertIn("FAIL: no report from Blender", out)
-        self.assertEqual(fake_run.call_args[1]["timeout"], 5)
+        self.assertIn("timed out after 5s", out)
+        self.assertIn("killed", out)
+        self.assertIn("exit code", out)
+        self.assertEqual(fake_run.process.communicate_timeout, 5)
+        self.assertTrue(fake_run.process.terminated)
 
     def test_diagnose_only_prints_preflight_json_and_returns_zero(self):
         report = _harness_report()
@@ -673,15 +711,100 @@ class MainTests(unittest.TestCase):
         fake_run.assert_not_called()
 
     def test_default_out_dir_uses_script_stem(self):
-        fake = mock.Mock(stdout=_output(_harness_report()), stderr="", returncode=0)
+        fake = _FakeProcess(_output(_harness_report()), "", 0)
         with mock.patch.object(run, "find_blender", return_value="/bin/blender"), \
-             mock.patch.object(run.subprocess, "run", return_value=fake), \
+             mock.patch.object(run.subprocess, "Popen", return_value=fake), \
              mock.patch.object(run, "HERE", self.tmp.name), \
              mock.patch.object(run.sys, "argv", ["run.py", self.script]), \
              mock.patch("sys.stdout", new_callable=io.StringIO):
             code = run.main()
         self.assertEqual(code, 0)
         self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "out", "model", "report.json")))
+
+
+class _FakeProcess:
+    def __init__(self, stdout="", stderr="", returncode=0, timeout_exc=None):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+        self.timeout_exc = timeout_exc
+        self.communicate_timeout = None
+        self.terminated = False
+        self.killed = False
+        self.pid = 999999999
+
+    def communicate(self, timeout=None):
+        self.communicate_timeout = timeout
+        if self.timeout_exc is not None:
+            raise self.timeout_exc
+        return self.stdout, self.stderr
+
+    def poll(self):
+        return self.returncode if self.timeout_exc is None else None
+
+    def wait(self, timeout=None):
+        if self.timeout_exc is not None:
+            self.returncode = -15
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+class HangingBlenderTimeoutTests(unittest.TestCase):
+    def test_fake_hanging_blender_is_killed_and_partial_png_removed(self):
+        if os.name != "posix":
+            self.skipTest("process group kill test needs POSIX")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "model.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write(SCRIPT)
+            fake_blender = os.path.join(tmp, "fake_blender.py")
+            _write_executable(fake_blender, FAKE_HANGING_BLENDER)
+            out = os.path.join(tmp, "out")
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "run.py"), script,
+                    "--out", out, "--blender", fake_blender,
+                    "--timeout", "1", "--res", "64", "--samples", "2", "--json",
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            summary = json.loads(proc.stdout)
+            json.dumps(summary, allow_nan=False)
+            self.assertFalse(summary["ok"])
+            self.assertIn("timed out after 1s", summary["error"])
+            self.assertIn("killed", summary["error"])
+            self.assertIn("exit code", summary["error"])
+            self.assertIsNotNone(summary["blender_returncode"])
+            self.assertIn("incomplete render", summary["error"])
+            self.assertFalse(os.path.exists(os.path.join(out, "renders", "front.png")))
+            self.assertFalse(os.path.exists(os.path.join(out, "report.json")))
+            with open(os.path.join(out, "child.pid"), encoding="utf-8") as handle:
+                child_pid = int(handle.read().strip())
+            alive = True
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                except PermissionError:
+                    break
+                time.sleep(0.1)
+            if alive:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            self.assertFalse(alive, f"child process {child_pid} survived the timeout")
 
 
 class WriteReportTests(unittest.TestCase):
@@ -780,6 +903,37 @@ class RealBlenderRepairTest(unittest.TestCase):
                 final_report = json.load(handle)
             self.assertTrue(final_report["ok"])
             self.assertTrue(all(final_report["checks"].values()))
+
+
+@unittest.skipUnless(BLENDER, "Blender binary not found")
+class RealBlenderTimeoutTests(unittest.TestCase):
+    def test_real_blender_is_stopped_after_short_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "hang.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("import time\ntime.sleep(30)\n")
+            out = os.path.join(tmp, "out")
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "run.py"), script,
+                    "--out", out, "--blender", BLENDER,
+                    "--timeout", "1", "--res", "64", "--samples", "2", "--json",
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            summary = json.loads(proc.stdout)
+            json.dumps(summary, allow_nan=False)
+            self.assertFalse(summary["ok"])
+            self.assertIn("timed out after 1s", summary["error"])
+            self.assertIn("killed", summary["error"])
+            self.assertIsNotNone(summary["blender_returncode"])
+            self.assertFalse(os.path.exists(os.path.join(out, "report.json")))
+            renders_dir = os.path.join(out, "renders")
+            if os.path.isdir(renders_dir):
+                self.assertEqual(
+                    [name for name in os.listdir(renders_dir) if name.endswith(".png")], []
+                )
 
 
 if __name__ == "__main__":

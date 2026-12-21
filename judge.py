@@ -25,8 +25,8 @@ import cli_util
 
 VESSEL_WORDS = ("cup", "mug", "vase", "bowl", "bottle", "glass", "pot", "jug", "can", "tasse", "becher", "vase", "schüssel", "flasche", "glas", "topf", "kanne")
 
-PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+PNG_MAGIC = cli_util.PNG_MAGIC
+PNG_END = cli_util.PNG_END
 RETRYABLE_HTTP_CODES = (408, 409, 425, 429, 500, 502, 503, 504)
 JUDGE_ATTEMPTS = 5
 JUDGE_RETRY_BASE_DELAY = 1.0
@@ -170,11 +170,12 @@ def _http_error_message(exc):
 def _data_url(path):
     with open(path, "rb") as handle:
         raw = handle.read()
-    if not raw:
+    problem = cli_util.png_problem(raw)
+    if problem == "empty":
         raise ValueError(f"render file is empty: {path}")
-    if not raw.startswith(PNG_MAGIC):
+    if problem == "not a PNG":
         raise ValueError(f"render file is not a PNG: {path}")
-    if b"IHDR" not in raw[8:33] or not raw.endswith(PNG_END):
+    if problem:
         raise ValueError(f"render PNG is damaged or truncated: {path}")
     encoded = base64.b64encode(raw).decode("ascii")
     return "data:image/png;base64," + encoded
