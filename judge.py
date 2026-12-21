@@ -35,12 +35,102 @@ Answer with JSON only, no other text:
 {"matches": true or false, "score": integer 0 to 10, "problems": ["short problem 1", "short problem 2"], "fix": "one short instruction for the script author"}"""
 
 
-def judge_prompt_for(description):
-    """Add a vessel note only when the description asks for an open vessel."""
+def layout_facts(layout):
+    """Compact geometry facts from a harness layout report (or a fact dict).
+
+    Accepts a full layout report (layout from report.json), a whole report with
+    a "layout" key, or an already compact dict with on_ground / upright /
+    connected / floating_parts. Returns None when there is nothing to pass on.
+    """
+    if not isinstance(layout, dict) or not layout:
+        return None
+    if isinstance(layout.get("layout"), dict):
+        layout = layout["layout"]
+    support = layout.get("support") if isinstance(layout.get("support"), dict) else {}
+    floating = []
+    for item in layout.get("floating_parts") or []:
+        if isinstance(item, dict):
+            name = item.get("name") or ", ".join(item.get("parts") or []) or "part"
+            floating.append({
+                "name": str(name),
+                "gap": item.get("gap"),
+                "toward": item.get("toward"),
+                "move": str(item.get("move") or ""),
+            })
+        else:
+            floating.append({"name": str(item), "gap": None, "toward": None, "move": ""})
+    overlaps = layout.get("overlaps") if isinstance(layout.get("overlaps"), list) else []
+    upright = layout["upright"] if "upright" in layout else not bool(support.get("inverted_support"))
+    connected = layout["connected"] if "connected" in layout else not floating
+    return {
+        "on_ground": bool(layout.get("on_ground")),
+        "upright": bool(upright),
+        "connected": bool(connected),
+        "floating_parts": floating,
+        "overlap_pairs": len(overlaps),
+        "z_min": layout.get("z_min"),
+        "z_max": layout.get("z_max"),
+    }
+
+
+def layout_facts_prompt(layout):
+    """Text block with measured geometry facts for the judge prompt ('' if none)."""
+    facts = layout_facts(layout)
+    if facts is None:
+        return ""
+    lines = [
+        "Measured geometry facts from the build check (measured on the real mesh; trust these numbers more than your guess from the image):",
+    ]
+    if isinstance(facts.get("z_min"), (int, float)) and isinstance(facts.get("z_max"), (int, float)):
+        lines.append(
+            f"- lowest point z_min = {facts['z_min']} m, highest point z_max = {facts['z_max']} m (the model must stand on z = 0)"
+        )
+    if facts["on_ground"]:
+        lines.append("- on_ground: yes (the lowest point touches the floor)")
+    else:
+        lines.append("- on_ground: no (the model floats above the floor or goes below z = 0)")
+    if facts["upright"]:
+        lines.append("- upright: yes (the model stands the right way up)")
+    else:
+        lines.append("- upright: no (the model stands upside down: the big flat part is at the bottom, the legs point up)")
+    if facts["connected"]:
+        lines.append("- connected: yes (every part touches the ground or a grounded part)")
+    else:
+        parts = []
+        for item in facts["floating_parts"]:
+            hint = f"{item['name']}"
+            if item.get("move"):
+                hint += f" ({item['move']})"
+            parts.append(hint)
+        lines.append(
+            "- connected: no (these parts float and touch neither the ground nor a grounded part: "
+            + "; ".join(parts) + ")"
+        )
+    count = int(facts.get("overlap_pairs") or 0)
+    lines.append("- overlaps: " + ("no two parts overlap" if count == 0 else f"{count} part pair(s) overlap"))
+    lines.append(
+        "Do not contradict these facts: if a fact says no, report it as a problem and never claim the opposite. "
+        "Use the images for shape and proportions, and these facts for ground contact, orientation and floating parts."
+    )
+    return "\n".join(lines)
+
+
+def judge_prompt_for(description, layout=None):
+    """Add a vessel note only when the description asks for an open vessel.
+
+    Optional layout: measured layout facts from the harness (or a full report /
+    layout report). They go into the system prompt so the judge does not guess
+    ground contact, orientation or floating parts from the images.
+    """
     text = (description or "").lower()
     if any(word in text for word in VESSEL_WORDS):
-        return JUDGE_PROMPT + "\nFor this object: the body must be open at the top and hollow inside."
-    return JUDGE_PROMPT + "\nFor this object: do NOT ask for a hollow interior or an open top; check the parts, their proportions and the orientation."
+        prompt = JUDGE_PROMPT + "\nFor this object: the body must be open at the top and hollow inside."
+    else:
+        prompt = JUDGE_PROMPT + "\nFor this object: do NOT ask for a hollow interior or an open top; check the parts, their proportions and the orientation."
+    block = layout_facts_prompt(layout)
+    if block:
+        prompt += "\n\n" + block
+    return prompt
 
 
 def _data_url(path):
@@ -69,7 +159,7 @@ def parse_verdict(text):
     return None
 
 
-def judge_renders(description, render_paths, url, model, key="", timeout=180):
+def judge_renders(description, render_paths, url, model, key="", timeout=180, layout=None):
     """Ask the vision model about the renders.
 
     Returns {"matches": bool, "score": int, "problems": [...], "fix": str, "model": str, "error": None}
@@ -88,7 +178,7 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180):
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": judge_prompt_for(description)},
+            {"role": "system", "content": judge_prompt_for(description, layout=layout)},
             {"role": "user", "content": content},
         ],
         "temperature": 0.0,
@@ -125,12 +215,18 @@ def main():
     parser.add_argument("--url", default=os.environ.get("BLENDER_AI_VISION_URL", ""))
     parser.add_argument("--model", default=os.environ.get("BLENDER_AI_VISION_MODEL", ""))
     parser.add_argument("--key", default=os.environ.get("BLENDER_AI_VISION_KEY", ""))
+    parser.add_argument("--report", default="", help="optional report.json; its layout facts go into the judge prompt")
     args = parser.parse_args()
+    layout = None
+    if args.report:
+        with open(args.report, encoding="utf-8") as handle:
+            data = json.load(handle)
+        layout = data.get("layout") if isinstance(data, dict) and isinstance(data.get("layout"), dict) else data
     if not args.url or not args.model:
         raise SystemExit("Set --url and --model (or BLENDER_AI_VISION_URL and BLENDER_AI_VISION_MODEL).")
     renders = [os.path.join(args.renders, name + ".png") for name in ("front", "right", "back", "iso")]
     renders = [path for path in renders if os.path.exists(path)]
-    verdict = judge_renders(args.description, renders, args.url, args.model, args.key)
+    verdict = judge_renders(args.description, renders, args.url, args.model, args.key, layout=layout)
     print(json.dumps(verdict, indent=2))
     return 0 if verdict.get("error") is None else 1
 

@@ -20,8 +20,14 @@ Fixers:
   auto   uses llm when BLENDER_AI_LLM_URL and BLENDER_AI_LLM_MODEL are set,
          else rules.
 
+  python3 ai-loop/loop.py my_model.py --diagnose-only
+
 The loop stops when all checks pass, when a round makes no progress, when the
 fixer has no fix, or when --max-rounds is reached.
+
+--diagnose-only is a fast pre-flight check: one Blender run, no fixer, no LLM
+and no vision judge. It prints one compact JSON with the checks build,
+on_ground, upright, connected and overlaps, and exits 0 (pass) or 1 (fail).
 Output: ai-loop/out/<script name>-loop/
   round_1/ ... round_N/   build.py, report.json, renders/, scene.blend
   final.py                the last script that passed all checks (or the last try)
@@ -44,6 +50,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import geometry_diag  # noqa: E402
 import judge as judge_mod  # noqa: E402
 
 RUN = os.path.join(HERE, "run.py")
@@ -419,6 +426,22 @@ def pick_fixer(args):
     return "rules", None
 
 
+def diagnose_only(args, start_script):
+    """Pre-flight check: one Blender run, compact JSON, no fixer, no LLM, no judge."""
+    stem = os.path.splitext(os.path.basename(start_script))[0]
+    out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", stem + "-preflight")
+    round_dir = os.path.join(out_dir, "preflight")
+    os.makedirs(round_dir, exist_ok=True)
+    round_script = os.path.join(round_dir, "build.py")
+    shutil.copyfile(start_script, round_script)
+    report = run_round(round_script, round_dir, args)
+    summary = geometry_diag.preflight_report(report)
+    summary["script"] = start_script
+    summary["out_dir"] = out_dir
+    print(json.dumps(summary, indent=2), flush=True)
+    return 0 if summary["ok"] else 1
+
+
 def run_round(script_path, round_dir, args):
     cmd = [
         sys.executable, RUN, script_path,
@@ -530,11 +553,15 @@ def main():
     parser.add_argument("--judge-model", default="", help="vision model id; enables the vision judge when set")
     parser.add_argument("--judge-key", default="", help="vision model key (default: BLENDER_AI_VISION_KEY)")
     parser.add_argument("--min-score", type=int, default=7, help="vision judge score needed to pass (default 7)")
+    parser.add_argument("--diagnose-only", action="store_true",
+                        help="pre-flight check only: one Blender run, compact JSON, no fixer, no LLM, no vision judge")
     args = parser.parse_args()
 
     start_script = os.path.abspath(args.script)
     if not os.path.exists(start_script):
         raise SystemExit(f"build script not found: {start_script}")
+    if args.diagnose_only:
+        return diagnose_only(args, start_script)
     fixer_name, llm_cfg = pick_fixer(args)
 
     judge_model = args.judge_model or os.environ.get("BLENDER_AI_VISION_MODEL", "")
@@ -590,7 +617,8 @@ def main():
         judge_ok = True
         if checks_ok and judge_enabled:
             verdict = judge_mod.judge_renders(
-                args.task, report.get("renders", []), judge_url, judge_model, judge_key
+                args.task, report.get("renders", []), judge_url, judge_model, judge_key,
+                layout=report.get("layout"),
             )
             entry["judge"] = verdict
             if not verdict.get("error"):

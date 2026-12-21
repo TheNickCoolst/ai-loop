@@ -1,6 +1,7 @@
 """Mocked unit tests for the world-space layout diagnosis (no Blender needed)."""
 
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -26,6 +27,7 @@ def _load(name, filename):
 
 
 loop = _load("ai_loop_loop_layout", "loop.py")
+run = _load("ai_loop_run_layout", "run.py")
 
 SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
 
@@ -712,3 +714,174 @@ class FloatingLoopTests(unittest.TestCase):
         new_text, reason = loop.rule_fix(SCRIPT, report, 1.0)
         self.assertIsNone(new_text)
         self.assertIn("no rule matches", reason)
+
+
+def _grounded_shells(shells, shift=0.5):
+    return [
+        shell(s["name"], (s["bbox_min"][0], s["bbox_min"][1], s["bbox_min"][2] + shift),
+              (s["bbox_max"][0], s["bbox_max"][1], s["bbox_max"][2] + shift))
+        for s in shells
+    ]
+
+
+def _preflight_report(shells, checks=None):
+    lo, hi = bbox_of(shells)
+    layout = geometry_diag.diagnose(lo, hi, shells)
+    report = _report(layout=layout)
+    if checks is not None:
+        report["checks"] = checks
+    return report
+
+
+ALL_OK = {
+    "has_mesh": True, "watertight": True, "no_loose_vertices": True,
+    "on_ground": True, "upright": True, "connected": True,
+}
+
+
+class PreflightTests(unittest.TestCase):
+    def test_clean_table_passes_preflight(self):
+        report = _preflight_report(table_shells(), dict(ALL_OK))
+        summary = geometry_diag.preflight_report(report)
+        self.assertEqual(summary["stage"], "preflight")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertEqual(set(summary["checks"]), {"build", "on_ground", "upright", "connected", "overlaps"})
+        self.assertTrue(all(summary["checks"].values()))
+        self.assertEqual(summary["layout"]["overlap_pairs"], 0)
+        self.assertEqual(summary["layout"]["floating_parts"], [])
+        json.dumps(summary)
+
+    def test_inverted_grounded_table_fails_only_upright(self):
+        shells = _grounded_shells(upside_down_table_shells())
+        checks = dict(ALL_OK, upright=False)
+        summary = geometry_diag.preflight_report(_preflight_report(shells, checks))
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["upright"])
+        self.assertTrue(summary["checks"]["on_ground"])
+        self.assertFalse(summary["checks"]["upright"])
+        self.assertTrue(summary["checks"]["connected"])
+        self.assertTrue(any("inverted_support" in w for w in summary["warnings"]))
+
+    def test_floating_tabletop_fails_only_connected(self):
+        shells = floating_table_shells()
+        checks = dict(ALL_OK, connected=False)
+        summary = geometry_diag.preflight_report(_preflight_report(shells, checks))
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["connected"])
+        self.assertEqual(summary["layout"]["floating_parts"][0]["name"], "Top")
+        self.assertEqual(summary["layout"]["floating_parts"][0]["move"], "move Top down by 0.200 m to touch Leg0")
+        json.dumps(summary)
+
+    def test_whole_floating_model_fails_only_on_ground(self):
+        shells = [shell("Box", (-0.5, -0.5, 0.3), (0.5, 0.5, 0.8))]
+        checks = dict(ALL_OK, on_ground=False)
+        summary = geometry_diag.preflight_report(_preflight_report(shells, checks))
+        self.assertEqual(summary["failed"], ["on_ground"])
+        self.assertEqual(summary["layout"]["floating_parts"], [])
+
+    def test_deep_overlap_fails_overlaps_check(self):
+        shells = [
+            shell("Top", (-0.5, -0.5, 0.0), (0.5, 0.5, 0.6)),
+            shell("Leg0", (0.38, 0.38, 0.0), (0.46, 0.46, 0.7)),
+        ]
+        summary = geometry_diag.preflight_report(_preflight_report(shells, dict(ALL_OK)))
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["overlaps"])
+        self.assertEqual(summary["layout"]["overlap_pairs"], 1)
+        self.assertEqual(summary["layout"]["deep_overlaps"][0]["a"], "Top")
+        self.assertEqual(summary["layout"]["deep_overlaps"][0]["b"], "Leg0")
+
+    def test_mug_handle_overlap_passes_overlaps_check(self):
+        shells = mug_like_shells()
+        summary = geometry_diag.preflight_report(_preflight_report(shells, dict(ALL_OK)))
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertEqual(summary["layout"]["overlap_pairs"], 1)
+        self.assertEqual(summary["layout"]["deep_overlaps"], [])
+
+    def test_build_error_fails_with_build_only(self):
+        summary = geometry_diag.preflight_report({
+            "ok": False, "error": "Traceback (most recent call last):\nRuntimeError: boom",
+            "objects": [], "checks": {}, "layout": {},
+        })
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["build"])
+        self.assertFalse(summary["checks"]["build"])
+        self.assertEqual(summary["error"], "RuntimeError: boom")
+
+    def test_report_without_harness_checks_uses_layout_facts(self):
+        summary = geometry_diag.preflight_report(_preflight_report(floating_table_shells()))
+        self.assertEqual(summary["failed"], ["connected"])
+        self.assertFalse(summary["layout"]["connected"])
+        summary = geometry_diag.preflight_report(_preflight_report(table_shells()))
+        self.assertTrue(summary["ok"])
+
+    def test_run_diagnose_only_prints_json_and_returns_exit_code(self):
+        cases = [
+            (table_shells(), dict(ALL_OK), 0),
+            (floating_table_shells(), dict(ALL_OK, connected=False), 1),
+        ]
+        for shells, checks, expected in cases:
+            report = _preflight_report(shells, checks)
+            with tempfile.TemporaryDirectory() as tmp:
+                script = os.path.join(tmp, "model.py")
+                with open(script, "w", encoding="utf-8") as handle:
+                    handle.write(SCRIPT)
+                with mock.patch.object(run, "find_blender", return_value="blender"), \
+                     mock.patch.object(run.subprocess, "run") as fake_run, \
+                     mock.patch.object(run, "parse_report", return_value=report), \
+                     mock.patch.object(run.sys, "argv", ["run.py", script, "--out", tmp, "--diagnose-only"]), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    fake_run.return_value = mock.Mock(stdout="", stderr="", returncode=0)
+                    code = run.main()
+            summary = json.loads(out.getvalue())
+            self.assertEqual(code, expected)
+            self.assertEqual(summary["ok"], expected == 0)
+            self.assertEqual(summary["stage"], "preflight")
+
+
+class DiagnoseOnlyLoopTests(unittest.TestCase):
+    def _run(self, report):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = os.path.join(tmp.name, "model.py")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(SCRIPT)
+        out_dir = os.path.join(tmp.name, "out")
+
+        def fake_round(script_path, round_dir, args):
+            self.assertTrue(os.path.exists(script_path))
+            return report
+
+        argv = ["loop.py", script, "--out", out_dir, "--diagnose-only"]
+        with mock.patch.object(loop, "run_round", side_effect=fake_round), \
+             mock.patch.object(loop, "pick_fixer", side_effect=AssertionError("pick_fixer must not be called")), \
+             mock.patch.object(loop.judge_mod, "judge_renders", side_effect=AssertionError("judge must not be called")), \
+             mock.patch.object(loop.sys, "argv", argv), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = loop.main()
+        return code, json.loads(out.getvalue()), out_dir
+
+    def test_clean_model_preflight_passes_without_fixer_or_judge(self):
+        code, summary, out_dir = self._run(_preflight_report(table_shells(), dict(ALL_OK)))
+        self.assertEqual(code, 0)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "history.json")))
+
+    def test_floating_tabletop_preflight_fails_with_move_hint(self):
+        report = _preflight_report(floating_table_shells(), dict(ALL_OK, connected=False))
+        code, summary, _ = self._run(report)
+        self.assertEqual(code, 1)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["connected"])
+        self.assertIn("move Top down by 0.200 m", summary["layout"]["floating_parts"][0]["move"])
+        json.dumps(summary)
+
+    def test_inverted_table_preflight_fails_with_upright(self):
+        shells = _grounded_shells(upside_down_table_shells())
+        report = _preflight_report(shells, dict(ALL_OK, upright=False))
+        code, summary, _ = self._run(report)
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["failed"], ["upright"])
