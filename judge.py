@@ -17,6 +17,7 @@ import math
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -26,6 +27,9 @@ VESSEL_WORDS = ("cup", "mug", "vase", "bowl", "bottle", "glass", "pot", "jug", "
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+RETRYABLE_HTTP_CODES = (408, 409, 425, 429, 500, 502, 503, 504)
+JUDGE_ATTEMPTS = 5
+JUDGE_RETRY_BASE_DELAY = 1.0
 
 JUDGE_PROMPT = """You are a strict 3D model reviewer. You see 4 renders of one 3D model from different angles (front, right, back, iso). You get a text description of what the model should be.
 
@@ -144,6 +148,23 @@ def judge_prompt_for(description, layout=None):
     if block:
         prompt += "\n\n" + block
     return prompt
+
+
+def _http_error_message(exc):
+    body = ""
+    try:
+        raw = exc.read(500)
+    except Exception as read_exc:
+        raw = b""
+        _ = read_exc
+    if isinstance(raw, bytes):
+        body = raw.decode("utf-8", errors="replace")
+    elif isinstance(raw, str):
+        body = raw
+    body = " ".join(body.split())[:500]
+    reason = "" if exc.reason is None else str(exc.reason)
+    message = f"HTTP {exc.code} {reason}".strip()
+    return message + (f": {body}" if body else "")
 
 
 def _data_url(path):
@@ -296,24 +317,40 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
         endpoint, data=json.dumps(payload, allow_nan=False).encode("utf-8"),
         headers=headers, method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = cli_util.decode_json(
-                response.read(4_000_000).decode("utf-8", errors="replace")
-            )
-        reply = data["choices"][0]["message"]["content"]
-        if not isinstance(reply, str):
-            return {"error": "judge reply has no text"}
-    except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError) as exc:
-        return {"error": f"judge endpoint failed: {exc}"}
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        return {"error": f"could not read judge reply: {exc}"}
-    verdict = parse_verdict(reply)
-    if verdict is None:
-        return {"error": "judge reply had no JSON verdict: " + reply[:200]}
-    verdict["model"] = model.strip()
-    verdict["error"] = None
-    return verdict
+    last_error = "judge endpoint failed: unknown error"
+    for attempt in range(JUDGE_ATTEMPTS):
+        retry_delay = None
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = cli_util.decode_json(
+                    response.read(4_000_000).decode("utf-8", errors="replace")
+                )
+            reply = data["choices"][0]["message"]["content"]
+            if not isinstance(reply, str):
+                last_error = "judge reply has no text"
+            elif not reply.strip():
+                last_error = "judge reply is empty"
+            else:
+                verdict = parse_verdict(reply)
+                if verdict is not None:
+                    verdict["model"] = model.strip()
+                    verdict["error"] = None
+                    return verdict
+                last_error = "judge reply had no JSON verdict: " + reply[:200]
+        except urllib.error.HTTPError as exc:
+            retry_delay = cli_util.retry_after_seconds(exc)
+            last_error = "judge endpoint failed: " + _http_error_message(exc)
+            if exc.code not in RETRYABLE_HTTP_CODES:
+                return {"error": last_error}
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            last_error = f"judge endpoint failed: {exc}"
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            last_error = f"could not read judge reply: {exc}"
+        if attempt < JUDGE_ATTEMPTS - 1:
+            delay = retry_delay if retry_delay is not None else JUDGE_RETRY_BASE_DELAY * (attempt + 1)
+            if delay > 0:
+                time.sleep(delay)
+    return {"error": last_error}
 
 
 def read_report_file(path):

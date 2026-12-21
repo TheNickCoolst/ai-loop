@@ -221,8 +221,10 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
             item = queue.pop(0)
         status = 200
         raw = None
+        extra_headers = {}
         if isinstance(item, dict):
             status = int(item.get("status", 200))
+            extra_headers = item.get("headers") or {}
             if "raw_body" in item:
                 raw = item["raw_body"]
                 if isinstance(raw, str):
@@ -237,6 +239,8 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
             "path": self.path, "body": body, "headers": dict(self.headers), "status": status,
         })
         self.send_response(status)
+        for name, value in extra_headers.items():
+            self.send_header(str(name), str(value))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -631,6 +635,7 @@ class RealBlenderTextToModelTests(unittest.TestCase):
 
     def test_loop_llm_retries_5xx_empty_answer_and_broken_json_with_real_blender(self):
         self.server.text_replies = [
+            {"status": 429, "raw_body": '{"error": "slow down"}', "headers": {"Retry-After": "0"}},
             {"status": 503, "raw_body": '{"error": "busy"}'},
             {"reply": ""},
             {"status": 200, "raw_body": "not valid json"},
@@ -668,8 +673,8 @@ class RealBlenderTextToModelTests(unittest.TestCase):
             self.assertEqual(summary["failed"], [])
 
             requests = self._text_requests()
-            self.assertEqual(len(requests), 4)
-            self.assertEqual([item["status"] for item in requests], [503, 200, 200, 200])
+            self.assertEqual(len(requests), 5)
+            self.assertEqual([item["status"] for item in requests], [429, 503, 200, 200, 200])
             for request in requests:
                 json.dumps(request["body"], allow_nan=False)
                 self.assertEqual(request["headers"].get("Authorization"), "Bearer retry-key")
@@ -690,6 +695,77 @@ class RealBlenderTextToModelTests(unittest.TestCase):
             self.assertIn("LLM (fake-text) rewrote the script", history["rounds"][0]["fix"])
             with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), FIXED_SCRIPT)
+
+    def test_loop_judge_retries_errors_and_rate_limit_with_real_blender(self):
+        self.server.vision_replies = [
+            {"status": 503, "raw_body": '{"error": "busy"}'},
+            {"reply": ""},
+            {"status": 200, "raw_body": "not valid json"},
+            {"status": 429, "raw_body": '{"error": "slow"}', "headers": {"Retry-After": "0"}},
+            GREEN_VERDICT,
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            start_script = os.path.join(tmp, "cube.py")
+            with open(start_script, "w", encoding="utf-8") as handle:
+                handle.write(FIXED_SCRIPT)
+            out_dir = os.path.join(tmp, "judge-retry-out")
+            env = dict(
+                os.environ,
+                BLENDER_BIN=BLENDER,
+                BLENDER_AI_VISION_MODEL="",
+                BLENDER_AI_VISION_URL="",
+                BLENDER_AI_VISION_KEY="",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "loop.py"), start_script,
+                    "--out", out_dir, "--fixer", "rules", "--task", "a wooden cube",
+                    "--judge-url", self.vision_url, "--judge-model", "fake-vision",
+                    "--judge-key", "judge-key", "--min-score", "7",
+                    "--max-rounds", "2", "--res", "64", "--samples", "2",
+                    "--timeout", "180", "--json",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=360, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            json.dumps(summary, allow_nan=False)
+            self.assertEqual(summary["stage"], "loop")
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["rounds"], 1)
+            self.assertEqual(summary["failed"], [])
+
+            requests = self._vision_requests()
+            self.assertEqual(len(requests), 5)
+            self.assertEqual([item["status"] for item in requests], [503, 200, 200, 429, 200])
+            for request in requests:
+                json.dumps(request["body"], allow_nan=False)
+                self.assertTrue(request["path"].endswith("/vision/chat/completions"))
+                self.assertEqual(request["headers"].get("Authorization"), "Bearer judge-key")
+                payload = request["body"]
+                self.assertEqual(payload["model"], "fake-vision")
+                self.assertIn("Measured geometry facts", payload["messages"][0]["content"])
+                images = [part for part in payload["messages"][1]["content"]
+                          if isinstance(part, dict) and part.get("type") == "image_url"]
+                self.assertEqual(len(images), 4)
+                for part in images:
+                    url = part["image_url"]["url"]
+                    self.assertTrue(url.startswith("data:image/png;base64,"))
+                    self.assertEqual(base64.b64decode(url.split(",", 1)[1])[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(self._text_requests(), [])
+
+            with open(os.path.join(out_dir, "round_1", "judge.json"), encoding="utf-8") as handle:
+                judged = json.load(handle)
+            self.assertTrue(judged["matches"])
+            self.assertEqual(judged["score"], 9)
+            self.assertIsNone(judged["error"])
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertEqual(history["stop_reason"], "all checks passed and the vision judge agrees")
+            self.assertEqual(len(history["rounds"]), 1)
+            self.assertTrue(history["rounds"][0]["judge"]["matches"])
+            self.assertEqual(history["rounds"][0]["judge"]["score"], 9)
 
     def test_from_text_json_with_judge_and_judge_cli_with_real_blender(self):
         self.server.text_replies = [

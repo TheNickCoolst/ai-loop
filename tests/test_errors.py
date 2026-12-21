@@ -324,7 +324,8 @@ class JudgeRenderEdgeTests(unittest.TestCase):
             render = os.path.join(tmp, "front.png")
             with open(render, "wb") as handle:
                 handle.write(VALID_PNG)
-            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                    mock.patch.object(judge.time, "sleep"):
                 return judge.judge_renders("a mug", [render], "http://x/v1", "vision")
 
     def test_http_error_returns_error_dict(self):
@@ -370,7 +371,8 @@ class JudgeRenderProtocolTests(unittest.TestCase):
             with open(render, "wb") as handle:
                 handle.write(VALID_PNG)
             paths = [render] if render_paths is None else render_paths(render)
-            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                    mock.patch.object(judge.time, "sleep"):
                 return judge.judge_renders(description, paths, "http://x/v1", "vision")
 
     def test_http_protocol_exception_returns_error_dict(self):

@@ -252,6 +252,36 @@ class LlmClientModuleTests(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertIn("timed out", str(ctx.exception))
 
+    def test_rate_limit_honors_retry_after_header(self):
+        error = urllib.error.HTTPError(
+            "http://example.test/v1/chat/completions", 429, "Too Many Requests",
+            {"Retry-After": "2"}, None,
+        )
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return json.dumps({"choices": [{"message": {"content": "after wait"}}]}).encode("utf-8")
+
+        replies = [error, _Resp()]
+
+        def fake_urlopen(request, timeout=0):
+            item = replies.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(llm_client.time, "sleep") as sleep:
+            content = llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(content, "after wait")
+        sleep.assert_called_once_with(2.0)
+
     def test_timeout_then_success(self):
         class _Resp:
             def __enter__(self):
