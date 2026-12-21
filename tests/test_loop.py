@@ -371,6 +371,46 @@ class LoopIntegrationTests(unittest.TestCase):
         self.assertEqual(history["stop_reason"], "maximum rounds reached")
         self.assertIsNone(history["rounds"][1]["fix"])
 
+    def test_malformed_checks_and_layout_in_failure_path_do_not_crash(self):
+        malformed = _report(
+            ok=False, checks=["not", "a", "dict"], warnings=[1, "bad warning"],
+            layout={"z_min": "bad", "overlaps": 7},
+        )
+        code, calls, history = self._run_loop([malformed], max_rounds=3)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, 2)
+        self.assertEqual(len(history["rounds"]), 2)
+        self.assertEqual(history["rounds"][0]["checks"], {})
+        self.assertEqual(history["rounds"][0]["warnings"], [1, "bad warning"])
+        self.assertIn("no progress", history["stop_reason"])
+
+    def test_non_dict_judge_verdict_is_handled_as_error(self):
+        argv = [
+            "loop.py", self.script, "--out", self.out, "--max-rounds", "1", "--fixer", "rules",
+            "--judge-url", "http://x/v1", "--judge-model", "vision", "--task", "a cube", "--json",
+        ]
+        with mock.patch.object(loop, "run_round", return_value=_report()), \
+                mock.patch.object(loop, "pick_fixer", return_value=("rules", None)), \
+                mock.patch.object(loop.judge_mod, "judge_renders", return_value=["not", "a", "dict"]), \
+                mock.patch.object(loop.sys, "argv", argv), \
+                mock.patch.dict(os.environ, {
+                    "BLENDER_AI_LLM_URL": "", "BLENDER_AI_LLM_MODEL": "",
+                    "BLENDER_AI_VISION_MODEL": "", "BLENDER_AI_VISION_URL": "",
+                }, clear=False), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = loop.main()
+        self.assertEqual(code, 0)
+        summary = json.loads(out.getvalue())
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["rounds"], 1)
+        self.assertIn("judge: unavailable", err.getvalue())
+        with open(os.path.join(self.out, "history.json"), encoding="utf-8") as handle:
+            history = json.load(handle)
+        self.assertEqual(
+            history["rounds"][0]["judge"]["error"], "judge returned a non-object reply"
+        )
+
 
 class LoopJsonAndArtifactTests(unittest.TestCase):
     def setUp(self):

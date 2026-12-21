@@ -373,11 +373,13 @@ def main():
         last_report = report
         checks_ok = passed(report)
         last_checks_ok = checks_ok
+        report_checks = report.get("checks") if isinstance(report.get("checks"), dict) else {}
+        report_warnings = report.get("warnings") if isinstance(report.get("warnings"), list) else []
         entry = {
             "round": round_index,
             "passed": False,
-            "checks": report.get("checks", {}),
-            "warnings": report.get("warnings", []),
+            "checks": report_checks,
+            "warnings": report_warnings,
             "error": report.get("error"),
             "dimensions": report.get("dimensions", []),
             "renders": report.get("renders", []),
@@ -393,6 +395,8 @@ def main():
                 args.task, report.get("renders", []), judge_url, judge_model, judge_key,
                 layout=report.get("layout"),
             )
+            if not isinstance(verdict, dict):
+                verdict = {"error": "judge returned a non-object reply"}
             entry["judge"] = verdict
             if not verdict.get("error"):
                 try:
@@ -446,26 +450,32 @@ def main():
             last_line = error_text.splitlines()[-1] if error_text else "error"
             attempt_log.append(f"Round {round_index}: the script raised {last_line}")
         elif checks_ok and not judge_ok:
+            problems = verdict.get("problems") if isinstance(verdict, dict) else None
+            if not isinstance(problems, (list, tuple)):
+                problems = []
             attempt_log.append(
                 f"Round {round_index}: checks passed, but the vision judge said the model does NOT match the task "
-                f"(score {verdict.get('score')}/10): {'; '.join(verdict.get('problems') or [])} "
+                f"(score {verdict.get('score')}/10): {'; '.join(str(item) for item in problems)} "
                 f"Fix: {verdict.get('fix') or 'none'}"
             )
         else:
-            failed_checks = [k for k, v in report.get("checks", {}).items() if not v]
-            layout = report.get("layout") or {}
+            failed_checks = [str(name) for name, value in report_checks.items() if not value]
+            layout = report.get("layout") if isinstance(report.get("layout"), dict) else {}
             layout_note = ""
-            if isinstance(layout, dict) and layout:
+            if layout:
+                overlaps = layout.get("overlaps")
+                overlap_count = len(overlaps) if isinstance(overlaps, (list, tuple)) else 0
                 layout_note = (
                     f"; z_min={layout.get('z_min')} m, z_max={layout.get('z_max')} m, "
-                    f"overlapping part pairs={len(layout.get('overlaps') or [])}"
+                    f"overlapping part pairs={overlap_count}"
                 )
+            warning_text = "; ".join(str(item) for item in report_warnings)
             attempt_log.append(
                 f"Round {round_index}: failed checks {', '.join(failed_checks) or 'none'}{layout_note}; "
-                + "; ".join(report.get("warnings", []))
+                + warning_text
             )
 
-        if verdict and not verdict.get("error") and checks_ok:
+        if isinstance(verdict, dict) and not verdict.get("error") and checks_ok:
             report["judge"] = verdict
         if fixer_name == "llm":
             new_text, fix_desc = llm_fix(current_text, report, llm_cfg, task=args.task, history=attempt_log)

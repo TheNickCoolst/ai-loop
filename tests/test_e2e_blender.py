@@ -533,5 +533,100 @@ class RealBlenderLoopDiagnoseOnlyTests(unittest.TestCase):
             json.dumps(summary, allow_nan=False)
 
 
+@unittest.skipUnless(BLENDER, "Blender binary not found")
+class RealBlenderLoopRepairE2ETests(unittest.TestCase):
+    def _env(self):
+        return dict(os.environ, BLENDER_BIN=BLENDER)
+
+    def test_loop_rules_repairs_floating_scene_with_real_blender(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            start_script = os.path.join(tmp, "floating_cube.py")
+            with open(start_script, "w", encoding="utf-8") as handle:
+                handle.write(BROKEN_SCRIPT)
+            out_dir = os.path.join(tmp, "loop-out")
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "loop.py"), start_script,
+                    "--out", out_dir, "--fixer", "rules", "--max-rounds", "3",
+                    "--res", "64", "--samples", "2", "--timeout", "180", "--json",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=300, env=self._env(),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            json.dumps(summary, allow_nan=False)
+            self.assertEqual(summary["stage"], "loop")
+            self.assertTrue(summary["ok"])
+            self.assertTrue(summary["passed"])
+            self.assertEqual(summary["fixer"], "rules")
+            self.assertEqual(summary["stop_reason"], "all checks passed")
+            self.assertEqual(summary["rounds"], 2)
+            self.assertEqual(summary["failed"], [])
+            self.assertEqual(summary["final_script"], os.path.join(out_dir, "final.py"))
+            self.assertEqual(summary["history"], os.path.join(out_dir, "history.json"))
+
+            with open(os.path.join(out_dir, "round_1", "report.json"), encoding="utf-8") as handle:
+                first = json.load(handle)
+            self.assertTrue(first["ok"])
+            self.assertFalse(first["checks"]["on_ground"])
+            self.assertAlmostEqual(first["layout"]["z_min"], 1.75, places=3)
+
+            with open(os.path.join(out_dir, "round_2", "report.json"), encoding="utf-8") as handle:
+                second = json.load(handle)
+            self.assertTrue(second["ok"])
+            self.assertTrue(all(second["checks"].values()), second["checks"])
+            self.assertAlmostEqual(second["layout"]["z_min"], 0.0, places=3)
+
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertEqual(history["stop_reason"], "all checks passed")
+            self.assertEqual(len(history["rounds"]), 2)
+            r1, r2 = history["rounds"]
+            self.assertFalse(r1["passed"])
+            self.assertFalse(r1["checks"]["on_ground"])
+            self.assertIn("ground", r1["fix"])
+            self.assertTrue(r2["passed"])
+            self.assertTrue(all(r2["checks"].values()))
+
+            with open(start_script, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), BROKEN_SCRIPT)
+            with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
+                final = handle.read()
+            self.assertIn("auto-fix", final)
+            self.assertIn("_o.location.z -= _min_z", final)
+            with open(os.path.join(out_dir, "round_2", "build.py"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), final)
+
+    def test_batch_preflight_json_over_all_examples_with_real_blender(self):
+        pattern = os.path.join(ROOT, "example_*.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "batch_preflight.py"), pattern,
+                    "--out", os.path.join(tmp, "preflight"), "--res", "64", "--samples", "2",
+                    "--timeout", "180", "--jobs", "2", "--json",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=360, env=self._env(),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            summary = json.loads(proc.stdout)
+        json.dumps(summary, allow_nan=False)
+        self.assertEqual(summary["stage"], "batch_preflight")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["count"], 5)
+        self.assertEqual(summary["passed"], 5)
+        self.assertEqual(summary["failed"], [])
+        names = sorted(os.path.basename(item["script"]) for item in summary["scripts"])
+        self.assertEqual(names, [
+            "example_chair.py", "example_lamp.py", "example_mug.py",
+            "example_open_plate.py", "example_table.py",
+        ])
+        for item in summary["scripts"]:
+            self.assertTrue(item["ok"], item)
+            self.assertEqual(item["failed"], [])
+            self.assertEqual(item["layout"]["floating_parts"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
