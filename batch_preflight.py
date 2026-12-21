@@ -45,7 +45,7 @@ def preflight_script(script, out_dir, res=128, samples=4, timeout=300, blender=N
     if blender:
         cmd += ["--blender", blender]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 30)
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout + 30)
     except subprocess.TimeoutExpired:
         return {"script": script, "ok": False, "failed": ["timeout"], "checks": {},
                 "error": "timeout", "warnings": [], "layout": {}}

@@ -48,7 +48,7 @@ OK_BUCKETS = ("pass", "skipping")
 
 
 def run(cmd, cwd, check=True):
-    proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+    proc = subprocess.run(cmd, cwd=cwd, text=True, errors="replace", capture_output=True)
     if check and proc.returncode != 0:
         tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
         raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{tail}")
@@ -168,7 +168,7 @@ def main():
     # --- 3. local tests -----------------------------------------------
     if not args.skip_local_test:
         try:
-            proc = subprocess.run(args.test, shell=True, cwd=repo, text=True, capture_output=True)
+            proc = subprocess.run(args.test, shell=True, cwd=repo, text=True, errors="replace", capture_output=True)
             if proc.returncode != 0:
                 tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
                 return finish(1, "local test", f"local tests failed, nothing was pushed:\n{tail}")

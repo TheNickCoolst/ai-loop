@@ -130,6 +130,12 @@ python3 ai-loop/batch_preflight.py "my_models/*.py" --json --out ai-loop/out/pre
 
 `tests/test_from_text.py` covers `from_text.py` offline: `slugify`, `generate_script` retries on HTTP/runtime errors and replies without code, the error exit when the model gives no script, the `request.txt` and `start.py` output files, the default `out/text-<slug>` folder, and the judge key/URL fallback (`--judge-key`, `BLENDER_AI_VISION_KEY`, then the text LLM key).
 
+`tests/test_edges.py` covers geometry edge cases: flat models (zero height) and line models (zero footprint), zero-volume shells, shells without names, diagonal floating moves with one step per axis, multiple floating parts sorted by gap, malformed layout fields, and `preflight_report` with `None` / whitespace errors / non-dict entries.
+
+`tests/test_harness.py` runs real Blender (skipped without a Blender binary) on harness edge cases: an empty scene, an empty mesh object (not watertight), two mesh objects plus a camera and a light, a loose vertex and a zero-area face, a build script that raises, and an output folder where `renders` cannot be created.
+
+`tests/test_errors.py` covers error branches: non-UTF-8 process output from git/gh/git-less tools and child scripts (decoded with `errors="replace"`, no crash), `autopr.py` main exits (not a GitHub remote, no changes, missing patch, branch exists), HTTP failures in `loop.chat_completion` (400 no retry, 500/429 retried, invalid JSON, null content, empty choices, connection errors), and `judge.judge_renders` with no renders, a missing render file, HTTP errors and non-JSON replies.
+
 ## Build from a text description
 
 `from_text.py` builds a model from a text description. It needs a language model. The first prompt asks for a correct layout (stands on Z = 0, right way up, no floating part). The repair loop passes the measured layout facts and the vision judge to every round: `tests/test_e2e.py` runs this full cycle against a local fake OpenAI server (text LLM + vision judge, Blender mocked) from a broken layout in round 1 to a passing model in round 2.

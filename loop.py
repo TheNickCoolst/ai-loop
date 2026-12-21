@@ -425,7 +425,12 @@ def chat_completion(cfg, system_prompt, user_prompt, *, temperature=0.1, max_tok
     for attempt in range(3):
         try:
             with urllib.request.urlopen(request, timeout=180) as response:
-                data = json.loads(response.read(2_000_000).decode("utf-8", errors="replace"))
+                raw = response.read(2_000_000).decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+            except ValueError as exc:
+                last_exc = f"reply is not valid JSON: {exc}"
+                break
             break
         except urllib.error.HTTPError as exc:
             last_exc = exc
@@ -625,14 +630,14 @@ def run_round(script_path, round_dir, args):
         "--samples", str(args.samples),
         "--timeout", str(args.timeout),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     report_path = os.path.join(round_dir, "report.json")
     report = None
     if os.path.exists(report_path):
         try:
             with open(report_path, encoding="utf-8") as handle:
                 report = json.load(handle)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             report = None
     if report is None:
         tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
