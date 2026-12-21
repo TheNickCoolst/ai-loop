@@ -25,8 +25,53 @@ INVERTED_MIN_BASE_SHARE = 0.5
 INVERTED_MIN_AREA_RATIO = 4.0
 
 
+def _finite(value, default=0.0):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _bbox_value(vector, axis):
+    try:
+        value = vector[axis]
+    except (TypeError, IndexError, KeyError):
+        return 0.0
+    return _finite(value)
+
+
+def _normalize_shells(shells):
+    """Return shells with finite, ordered bbox bounds; malformed entries are skipped."""
+    normalized = []
+    for index, shell in enumerate(shells or []):
+        if not isinstance(shell, dict):
+            continue
+        mn = shell.get("bbox_min")
+        mx = shell.get("bbox_max")
+        if not isinstance(mn, (list, tuple)) or not isinstance(mx, (list, tuple)):
+            continue
+        if len(mn) < 3 or len(mx) < 3:
+            continue
+        try:
+            mins = [float(value) for value in mn[:3]]
+            maxs = [float(value) for value in mx[:3]]
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(value) for value in mins + maxs):
+            continue
+        if any(mins[axis] > maxs[axis] for axis in range(3)):
+            continue
+        normalized.append({
+            "name": str(shell.get("name", f"part{index}")),
+            "bbox_min": mins,
+            "bbox_max": maxs,
+        })
+    return normalized
+
+
 def _r(value, digits=4):
-    return round(float(value), digits)
+    return round(_finite(value), digits)
 
 
 def _bbox_volume(bb_min, bb_max):
@@ -54,6 +99,7 @@ def find_overlaps(shells, min_ratio=DEFAULT_MIN_OVERLAP_RATIO, limit=8):
     ratio: overlap volume / bounding-box volume of the smaller part.
     Pairs that only touch (no common volume) are not reported.
     """
+    shells = _normalize_shells(shells)
     overlaps = []
     for i in range(len(shells)):
         a = shells[i]
@@ -116,6 +162,7 @@ def diagnose_support(
     of the top band, the model looks upside down (inverted_support).
     Models with fewer than 3 parts (a mug with a handle) are not judged.
     """
+    shells = _normalize_shells(shells)
     result = {
         "band_fraction": _r(band_fraction, 2),
         "parts": len(shells),
@@ -129,13 +176,13 @@ def diagnose_support(
     }
     if len(shells) < min_parts:
         return result
-    z_min = float(bbox_min[2])
-    z_max = float(bbox_max[2])
+    z_min = _bbox_value(bbox_min, 2)
+    z_max = _bbox_value(bbox_max, 2)
     height = z_max - z_min
     if height <= 0.0:
         return result
-    xy_min = [float(bbox_min[0]), float(bbox_min[1])]
-    xy_max = [float(bbox_max[0]), float(bbox_max[1])]
+    xy_min = [_bbox_value(bbox_min, 0), _bbox_value(bbox_min, 1)]
+    xy_max = [_bbox_value(bbox_max, 0), _bbox_value(bbox_max, 1)]
     footprint = max(0.0, xy_max[0] - xy_min[0]) * max(0.0, xy_max[1] - xy_min[1])
     if footprint <= 0.0:
         return result
@@ -215,6 +262,7 @@ def diagnose_connectivity(shells, bbox_min, bbox_max, *, tolerance):
     When no part is grounded at all, the global `floating` flag already reports
     it and this check stays quiet.
     """
+    shells = _normalize_shells(shells)
     result = {
         "evaluated": False,
         "tolerance": _r(tolerance),
@@ -305,6 +353,30 @@ def diagnose_connectivity(shells, bbox_min, bbox_max, *, tolerance):
     return result
 
 
+def _empty_layout(ground_tol):
+    return {
+        "z_min": 0.0,
+        "z_max": 0.0,
+        "height": 0.0,
+        "ground_tolerance": _r(ground_tol),
+        "on_ground": False,
+        "below_ground": False,
+        "floating": False,
+        "ground_gap": 0.0,
+        "overlaps": [],
+        "support": diagnose_support([], [0, 0, 0], [0, 0, 0]),
+        "connectivity": {
+            "evaluated": False,
+            "tolerance": _r(ground_tol),
+            "components": 0,
+            "grounded_components": 0,
+            "floating_parts": [],
+        },
+        "floating_parts": [],
+        "shells": [],
+    }
+
+
 def diagnose(
     bbox_min,
     bbox_max,
@@ -315,31 +387,17 @@ def diagnose(
     max_shells=16,
 ):
     """Build the layout report from the world-space bounding box and the parts."""
+    shells = _normalize_shells(shells)
     if not shells:
-        return {
-            "z_min": 0.0,
-            "z_max": 0.0,
-            "height": 0.0,
-            "ground_tolerance": _r(ground_tol),
-            "on_ground": False,
-            "below_ground": False,
-            "floating": False,
-            "ground_gap": 0.0,
-            "overlaps": [],
-            "support": diagnose_support(shells, bbox_min, bbox_max),
-            "connectivity": {
-                "evaluated": False,
-                "tolerance": _r(ground_tol),
-                "components": 0,
-                "grounded_components": 0,
-                "floating_parts": [],
-            },
-            "floating_parts": [],
-            "shells": [],
-        }
+        return _empty_layout(ground_tol)
 
-    z_min = float(bbox_min[2])
-    z_max = float(bbox_max[2])
+    safe_min = [_bbox_value(bbox_min, axis) for axis in range(3)]
+    safe_max = [_bbox_value(bbox_max, axis) for axis in range(3)]
+    for axis in range(3):
+        if safe_min[axis] > safe_max[axis]:
+            safe_min[axis], safe_max[axis] = safe_max[axis], safe_min[axis]
+    z_min = safe_min[2]
+    z_max = safe_max[2]
     height = max(0.0, z_max - z_min)
     tolerance = max(float(ground_tol), height * float(ground_tol_ratio))
     below_ground = z_min < -tolerance
@@ -355,7 +413,7 @@ def diagnose(
             "bbox_max": [_r(v) for v in mx],
         })
 
-    connectivity = diagnose_connectivity(shells, bbox_min, bbox_max, tolerance=tolerance)
+    connectivity = diagnose_connectivity(shells, safe_min, safe_max, tolerance=tolerance)
     return {
         "z_min": _r(z_min),
         "z_max": _r(z_max),
@@ -366,7 +424,7 @@ def diagnose(
         "floating": floating,
         "ground_gap": _r(z_min),
         "overlaps": find_overlaps(shells),
-        "support": diagnose_support(shells, bbox_min, bbox_max),
+        "support": diagnose_support(shells, safe_min, safe_max),
         "connectivity": connectivity,
         "floating_parts": connectivity["floating_parts"],
         "shells": listed,

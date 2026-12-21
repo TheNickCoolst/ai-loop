@@ -129,6 +129,72 @@ class LayoutWarningEdgeTests(unittest.TestCase):
         self.assertIn("parts A and B overlap deeply", warnings[0])
 
 
+class MalformedShellTests(unittest.TestCase):
+    def _bad_shells(self):
+        return [
+            None,
+            "not a shell",
+            {"name": "NoBounds"},
+            {"bbox_min": [0, 0], "bbox_max": [1, 1, 1]},
+            {"bbox_min": ["a", 0, 0], "bbox_max": [1, 1, 1]},
+            {"bbox_min": [0, 0, 0], "bbox_max": [1, 1, float("nan")]},
+            {"bbox_min": [2, 0, 0], "bbox_max": [1, 1, 1]},
+        ]
+
+    def test_malformed_shells_are_ignored_everywhere(self):
+        valid = shell("Box", (-0.5, -0.5, 0.0), (0.5, 0.5, 1.0))
+        unnamed = {"bbox_min": (0.0, 0.0, 0.0), "bbox_max": (0.25, 0.25, 0.25)}
+        mixed = self._bad_shells() + [unnamed, valid]
+        layout = geometry_diag.diagnose([-0.5, -0.5, 0.0], [0.5, 0.5, 1.0], mixed)
+        names = [item["name"] for item in layout["shells"]]
+        self.assertEqual(names, ["part7", "Box"])
+        self.assertTrue(layout["on_ground"])
+        self.assertTrue(layout["connectivity"]["evaluated"])
+        self.assertEqual(layout["connectivity"]["components"], 1)
+        self.assertEqual(len(layout["overlaps"]), 1)
+        self.assertEqual(layout["support"]["parts"], 2)
+        json.dumps(layout, allow_nan=False)
+
+    def test_find_overlaps_and_connectivity_ignore_malformed_shells(self):
+        valid = shell("Box", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+        mixed = self._bad_shells() + [valid]
+        self.assertEqual(geometry_diag.find_overlaps(mixed), [])
+        connectivity = geometry_diag.diagnose_connectivity(mixed, [0, 0, 0], [1, 1, 1], tolerance=0.01)
+        self.assertTrue(connectivity["evaluated"])
+        self.assertEqual(connectivity["components"], 1)
+        self.assertEqual(connectivity["floating_parts"], [])
+
+    def test_all_malformed_shells_behave_like_an_empty_scene(self):
+        layout = geometry_diag.diagnose([0, 0, 0], [1, 1, 1], self._bad_shells())
+        self.assertFalse(layout["on_ground"])
+        self.assertEqual(layout["shells"], [])
+        self.assertEqual(layout["overlaps"], [])
+        self.assertFalse(layout["connectivity"]["evaluated"])
+        self.assertEqual(layout["support"]["parts"], 0)
+        json.dumps(layout, allow_nan=False)
+
+    def test_non_finite_bbox_values_are_sanitized(self):
+        valid = shell("Box", (-0.5, -0.5, 0.0), (0.5, 0.5, 1.0))
+        layout = geometry_diag.diagnose(
+            [float("nan"), 0.0, float("inf")],
+            [1.0, float("-inf"), 1.0],
+            [valid],
+        )
+        self.assertEqual(layout["z_min"], 0.0)
+        self.assertEqual(layout["z_max"], 1.0)
+        self.assertTrue(layout["on_ground"])
+        json.dumps(layout, allow_nan=False)
+
+    def test_inverted_bbox_is_swapped(self):
+        valid = shell("Box", (-0.5, -0.5, 0.0), (0.5, 0.5, 1.0))
+        layout = geometry_diag.diagnose([0.5, 0.5, 1.0], [-0.5, -0.5, 0.0], [valid])
+        self.assertEqual(layout["z_min"], 0.0)
+        self.assertEqual(layout["z_max"], 1.0)
+        self.assertEqual(layout["height"], 1.0)
+        self.assertTrue(layout["on_ground"])
+        json.dumps(layout, allow_nan=False)
+
+
 class PreflightEdgeTests(unittest.TestCase):
     ALL_OK = {
         "has_mesh": True, "watertight": True, "no_loose_vertices": True,

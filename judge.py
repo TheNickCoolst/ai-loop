@@ -12,6 +12,7 @@ Used by loop.py / from_text.py (--judge-model) and usable on its own:
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import sys
@@ -139,13 +140,61 @@ def _data_url(path):
     return "data:image/png;base64," + encoded
 
 
+def _normalize_bool(value):
+    """Read a JSON boolean, also accepting the strings 'true' and 'false'."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "1")
+    return bool(value)
+
+
+def _normalize_score(value):
+    """Return a score as an integer in 0..10; invalid values become 0."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(number):
+        return 0
+    return max(0, min(10, int(round(number))))
+
+
+def _normalize_problems(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if item is not None][:6]
+    return [str(value)]
+
+
+def _normalize_verdict(data):
+    if not isinstance(data, dict) or "matches" not in data:
+        return None
+    return {
+        "matches": _normalize_bool(data.get("matches")),
+        "score": _normalize_score(data.get("score", 0)),
+        "problems": _normalize_problems(data.get("problems"))[:6],
+        "fix": str(data.get("fix") or ""),
+    }
+
+
+def _strip_trailing_commas(text):
+    return re.sub(r",(\s*[}\]])", r"\1", text)
+
+
 def parse_verdict(text):
     """Find the JSON verdict in a model reply.
 
     Tries JSONDecoder.raw_decode on every '{' in the text, so nested braces
     (inside a "fix" or "problems" string, or in extra nested fields), markdown
     code fences and text around the verdict do not cut the JSON short. The
-    last valid object that has a "matches" key wins.
+    last valid object that has a "matches" key wins. As a fallback, fenced
+    or raw JSON with trailing commas is accepted. Scores are clamped to 0..10.
     """
     if not text:
         return None
@@ -161,13 +210,22 @@ def parse_verdict(text):
             data, _end = decoder.raw_decode(text, pos)
         except json.JSONDecodeError:
             continue
-        if isinstance(data, dict) and "matches" in data:
-            verdict = {
-                "matches": bool(data.get("matches")),
-                "score": data.get("score", 0),
-                "problems": [str(p) for p in (data.get("problems") or [])][:6],
-                "fix": str(data.get("fix") or ""),
-            }
+        candidate = _normalize_verdict(data)
+        if candidate is not None:
+            verdict = candidate
+    if verdict is not None:
+        return verdict
+    candidates = re.findall(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+    if "{" in text and "}" in text:
+        candidates.append(text[text.find("{"):text.rfind("}") + 1])
+    for block in candidates:
+        try:
+            data = json.loads(_strip_trailing_commas(block))
+        except json.JSONDecodeError:
+            continue
+        candidate = _normalize_verdict(data)
+        if candidate is not None:
+            verdict = candidate
     return verdict
 
 
@@ -182,13 +240,18 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
     endpoint = url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
         endpoint += "/chat/completions"
+    for raw_path in render_paths:
+        try:
+            os.fspath(raw_path)
+        except TypeError as exc:
+            return {"error": f"could not read render: {exc}"}
     content = [
         {"type": "text", "text": "Description of the 3D model:\n" + description + "\n\nRenders in order: " + ", ".join(os.path.basename(p) for p in render_paths)},
     ]
     for path in render_paths:
         try:
             image_url = _data_url(path)
-        except OSError as exc:
+        except (OSError, TypeError, ValueError) as exc:
             return {"error": f"could not read render: {exc}"}
         content.append({"type": "image_url", "image_url": {"url": image_url}})
     payload = {

@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,6 +45,14 @@ class SlugifyTests(unittest.TestCase):
         self.assertLessEqual(len(slug), 40)
         self.assertFalse(slug.endswith("-"))
         self.assertNotIn("--", slug)
+
+    def test_slug_is_always_safe_ascii(self):
+        import re
+        for text in ("Über Tasse 2", "🧊", "---", "A" * 100, "100% Holz"):
+            with self.subTest(text=text):
+                slug = from_text.slugify(text)
+                self.assertRegex(slug, r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+                self.assertLessEqual(len(slug), 40)
 
 
 class GenerateScriptTests(unittest.TestCase):
@@ -135,6 +143,21 @@ class MainTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             rc = from_text.main()
         return rc, calls
+
+    def test_out_path_is_a_file_exits_with_clear_message(self):
+        out_file = os.path.join(self.tmp.name, "not-a-folder")
+        with open(out_file, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        argv = ["from_text.py", "a mug", "--out", out_file,
+                "--llm-url", CFG["url"], "--llm-model", CFG["model"]]
+        with mock.patch.object(from_text.sys, "argv", argv), \
+                mock.patch.object(from_text, "generate_script",
+                                  side_effect=AssertionError("must not call the model")), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                from_text.main()
+        self.assertIn("cannot create output folder", str(ctx.exception))
+        self.assertIn(out_file, str(ctx.exception))
 
     def test_missing_llm_config_exits_with_message(self):
         with mock.patch.object(from_text.sys, "argv", self._argv("a mug")), \

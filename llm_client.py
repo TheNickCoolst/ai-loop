@@ -1,10 +1,13 @@
 """Minimal OpenAI-compatible chat client and code extractor for the repair loop."""
 
+import http.client
 import json
 import re
 import time
 import urllib.error
 import urllib.request
+
+NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError)
 
 
 def extract_code(text, exclude=None):
@@ -29,6 +32,8 @@ def extract_code(text, exclude=None):
 
 def chat_completion(cfg, system_prompt, user_prompt, *, temperature=0.1, max_tokens=4000):
     """One chat completion call. Returns the reply text or raises RuntimeError."""
+    if not isinstance(cfg, dict) or not cfg.get("url") or not cfg.get("model"):
+        raise RuntimeError("LLM config needs a url and a model")
     url = cfg["url"].rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
@@ -63,7 +68,7 @@ def chat_completion(cfg, system_prompt, user_prompt, *, temperature=0.1, max_tok
             last_exc = exc
             if exc.code not in (408, 409, 425, 429, 500, 502, 503, 504):
                 break
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except NETWORK_ERRORS as exc:
             last_exc = exc
         if attempt < 2:
             time.sleep(1.5 * (attempt + 1))
