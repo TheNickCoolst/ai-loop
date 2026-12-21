@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -181,6 +183,17 @@ class PreflightScriptTests(unittest.TestCase):
         self.assertEqual(result["script"], "x.py")
         self.assertEqual(result["warnings"], ["floating_part: Top"])
 
+    def test_missing_interpreter_is_reported_as_error(self):
+        with mock.patch.object(batch.subprocess, "run",
+                               side_effect=OSError("No such file or directory: 'python'")):
+            result = batch.preflight_script("x.py", "/tmp/x")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failed"], ["error"])
+        self.assertIn("could not start run.py", result["error"])
+        self.assertIn("No such file", result["error"])
+        self.assertEqual(result["script"], "x.py")
+        self.assertEqual(result["layout"], {})
+
 
 class BatchTests(unittest.TestCase):
     def test_batch_all_ok_runs_each_script_in_own_folder(self):
@@ -202,6 +215,7 @@ class BatchTests(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["count"], 2)
         self.assertEqual(summary["passed"], 2)
+        self.assertEqual(summary["jobs"], 1)
         self.assertEqual(summary["failed"], [])
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][calls[0].index("--out") + 1], os.path.join(out_root, "a"))
@@ -234,6 +248,86 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(summary["passed"], 0)
         failed = {os.path.basename(item["script"]): item["failed"] for item in summary["failed"]}
         self.assertEqual(failed, {"a.py": ["timeout"], "b.py": ["no_json"]})
+        errors = {os.path.basename(item["script"]): item.get("error") for item in summary["failed"]}
+        self.assertEqual(errors["a.py"], "timeout")
+        self.assertIn("garbage", errors["b.py"])
+
+    def test_parallel_jobs_run_at_the_same_time_and_keep_script_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            names = ["a.py", "b.py", "c.py"]
+            scripts = [os.path.join(tmp, name) for name in names]
+            barrier = threading.Barrier(len(scripts), timeout=5)
+            delays = {"a": 0.12, "b": 0.06, "c": 0.0}
+
+            def fake_run(cmd, **kwargs):
+                stem = os.path.splitext(os.path.basename(cmd[2]))[0]
+                barrier.wait()
+                time.sleep(delays[stem])
+                return mock.Mock(stdout=_summary(True), stderr="", returncode=0)
+
+            with mock.patch.object(batch.subprocess, "run", side_effect=fake_run):
+                summary = batch.batch(scripts, os.path.join(tmp, "out"), jobs=3)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["count"], 3)
+        self.assertEqual(summary["passed"], 3)
+        self.assertEqual(summary["jobs"], 3)
+        self.assertEqual([item["script"] for item in summary["scripts"]], scripts)
+        self.assertEqual(summary["failed"], [])
+
+    def test_parallel_batch_mixes_pass_fail_timeout_and_broken_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            names = ["ok.py", "timeout.py", "broken.py", "fail.py"]
+            scripts = [os.path.join(tmp, name) for name in names]
+
+            def fake_run(cmd, **kwargs):
+                stem = os.path.splitext(os.path.basename(cmd[2]))[0]
+                if stem == "timeout":
+                    raise subprocess.TimeoutExpired(cmd="run.py", timeout=1)
+                if stem == "broken":
+                    return mock.Mock(stdout="not json", stderr="segfault", returncode=1)
+                if stem == "fail":
+                    return mock.Mock(stdout=_summary(False, ["upright"]), stderr="", returncode=1)
+                return mock.Mock(stdout=_summary(True), stderr="", returncode=0)
+
+            with mock.patch.object(batch.subprocess, "run", side_effect=fake_run):
+                summary = batch.batch(scripts, os.path.join(tmp, "out"), jobs=2)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["count"], 4)
+        self.assertEqual(summary["passed"], 1)
+        self.assertEqual([item["script"] for item in summary["scripts"]], scripts)
+        failed = {os.path.basename(item["script"]): item for item in summary["failed"]}
+        self.assertEqual(set(failed), {"timeout.py", "broken.py", "fail.py"})
+        self.assertEqual(failed["timeout.py"]["failed"], ["timeout"])
+        self.assertEqual(failed["broken.py"]["failed"], ["no_json"])
+        self.assertIn("segfault", failed["broken.py"]["error"])
+        self.assertEqual(failed["fail.py"]["failed"], ["upright"])
+        self.assertNotIn("error", failed["fail.py"])
+        json.dumps(summary)
+
+    def test_jobs_larger_than_script_count_still_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = [os.path.join(tmp, "a.py"), os.path.join(tmp, "b.py")]
+            with mock.patch.object(batch.subprocess, "run",
+                                   return_value=mock.Mock(stdout=_summary(True), stderr="", returncode=0)):
+                summary = batch.batch(scripts, os.path.join(tmp, "out"), jobs=8)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["count"], 2)
+        self.assertEqual(summary["passed"], 2)
+        self.assertEqual(summary["jobs"], 8)
+
+    def test_worker_exception_becomes_error_result_instead_of_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = [os.path.join(tmp, "a.py"), os.path.join(tmp, "b.py")]
+            with mock.patch.object(batch, "preflight_script", side_effect=RuntimeError("kaboom")):
+                summary = batch.batch(scripts, os.path.join(tmp, "out"), jobs=2)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["count"], 2)
+        self.assertEqual(summary["passed"], 0)
+        self.assertEqual(len(summary["failed"]), 2)
+        for item in summary["failed"]:
+            self.assertEqual(item["failed"], ["error"])
+            self.assertIn("pre-flight crashed: RuntimeError: kaboom", item["error"])
+        self.assertEqual([item["script"] for item in summary["scripts"]], scripts)
 
     def test_batch_with_empty_script_list_is_not_ok(self):
         summary = batch.batch([], "/tmp/out")
@@ -320,6 +414,9 @@ class MainTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["count"], 0)
+        self.assertEqual(payload["passed"], 0)
+        self.assertEqual(payload["failed"], [])
+        self.assertEqual(payload["scripts"], [])
         self.assertIn("no scripts found", payload["error"])
         self.assertIn("nothing_*.py", payload["error"])
 
@@ -341,8 +438,23 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(captured["scripts"], ["a.py"])
         self.assertEqual(captured["out_root"], "/tmp/o")
-        self.assertEqual(captured["kwargs"], {"res": 64, "samples": 2, "timeout": 45,
+        self.assertEqual(captured["kwargs"], {"jobs": 1, "res": 64, "samples": 2, "timeout": 45,
                                               "blender": "/bin/blender"})
+
+    def test_jobs_option_is_passed_through_to_batch(self):
+        captured = {}
+
+        def fake_batch(scripts, out_root, **kwargs):
+            captured["kwargs"] = kwargs
+            return {"ok": True, "count": 1, "passed": 1, "jobs": kwargs["jobs"], "failed": [],
+                    "scripts": [{"script": scripts[0], "ok": True}]}
+
+        with mock.patch.object(batch, "find_scripts", return_value=["a.py"]), \
+             mock.patch.object(batch, "batch", side_effect=fake_batch), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            code = batch.main(["a.py", "--jobs", "4"])
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["kwargs"]["jobs"], 4)
 
     def test_empty_blender_flag_becomes_none(self):
         captured = {}
@@ -370,6 +482,54 @@ class MainTests(unittest.TestCase):
             code = batch.main([])
         self.assertEqual(code, 1)
         self.assertEqual(captured["patterns"], [os.path.join(batch.HERE, "example_*.py")])
+
+
+class BatchCliValidationTests(unittest.TestCase):
+    def _valid(self, **overrides):
+        values = {"res": 128, "samples": 4, "timeout": 300, "jobs": 1}
+        values.update(overrides)
+        return mock.Mock(**values)
+
+    def test_valid_boundaries_pass(self):
+        batch.validate_args(self._valid())
+        batch.validate_args(self._valid(res=1, samples=1, timeout=1, jobs=1))
+
+    def test_non_positive_values_are_rejected_with_flag_name(self):
+        cases = [
+            ("res", 0, "--res"),
+            ("res", -8, "--res"),
+            ("samples", 0, "--samples"),
+            ("samples", -2, "--samples"),
+            ("timeout", 0, "--timeout"),
+            ("timeout", -5, "--timeout"),
+            ("jobs", 0, "--jobs"),
+            ("jobs", -3, "--jobs"),
+        ]
+        for name, value, flag in cases:
+            with self.subTest(name=name, value=value):
+                with self.assertRaises(SystemExit) as ctx:
+                    batch.validate_args(self._valid(**{name: value}))
+                message = str(ctx.exception)
+                self.assertIn(flag, message)
+                self.assertIn("greater than 0", message)
+
+    def test_main_rejects_bad_jobs_before_finding_scripts(self):
+        with mock.patch.object(batch, "find_scripts", side_effect=AssertionError("must not glob")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as ctx:
+                batch.main(["*.py", "--jobs", "0"])
+        self.assertIn("--jobs", str(ctx.exception))
+
+    def test_main_rejects_bad_render_limits(self):
+        for flag, value in (("--res", "0"), ("--samples", "-1"), ("--timeout", "0")):
+            with self.subTest(flag=flag):
+                with mock.patch.object(batch, "find_scripts", side_effect=AssertionError("must not glob")), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO):
+                    with self.assertRaises(SystemExit) as ctx:
+                        batch.main(["*.py", flag, value])
+                self.assertIn(flag, str(ctx.exception))
 
 
 class FindBlenderTests(unittest.TestCase):
@@ -430,6 +590,29 @@ class RealBlenderSmokeTest(unittest.TestCase):
         self.assertEqual(item["layout"]["overlap_pairs"], 0)
         self.assertEqual(item["layout"]["floating_parts"], [])
         self.assertIn("example_table.py: OK", out2.getvalue())
+
+    def test_parallel_preflight_all_examples_with_real_blender(self):
+        pattern = os.path.join(ROOT, "example_*.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                code = batch.main([
+                    pattern, "--out", tmp, "--res", "64", "--samples", "2",
+                    "--timeout", "180", "--jobs", "4", "--json",
+                ])
+            payload = json.loads(out.getvalue())
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["count"], 4)
+        self.assertEqual(payload["passed"], 4)
+        self.assertEqual(payload["jobs"], 4)
+        self.assertEqual(payload["failed"], [])
+        names = {os.path.basename(item["script"]) for item in payload["scripts"]}
+        self.assertEqual(names, {
+            "example_chair.py", "example_mug.py", "example_open_plate.py", "example_table.py",
+        })
+        for item in payload["scripts"]:
+            self.assertTrue(item["ok"], item)
+            self.assertEqual(item["layout"]["overlap_pairs"], 0)
 
 
 if __name__ == "__main__":

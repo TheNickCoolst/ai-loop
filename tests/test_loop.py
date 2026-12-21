@@ -366,5 +366,52 @@ class LlmFixerTests(unittest.TestCase):
         self.assertEqual(loop.extract_code(reply), "import bpy\nscene = bpy.context.scene\n")
 
 
+class FormatLayoutPromptTests(unittest.TestCase):
+    def _clean_layout(self):
+        return {
+            "z_min": 0.0, "z_max": 0.78, "height": 0.78, "ground_tolerance": 0.0156,
+            "below_ground": False, "floating": False,
+            "support": {
+                "evaluated": True, "inverted_support": False, "band_fraction": 0.15,
+                "bottom_area": 0.0256, "bottom_parts": 4, "top_area": 1.0, "top_parts": 1,
+            },
+            "floating_parts": [], "connectivity": {"evaluated": True}, "overlaps": [],
+            "shells": [{"name": "Top", "bbox_min": [-0.5, -0.5, 0.72], "bbox_max": [0.5, 0.5, 0.78]}],
+        }
+
+    def test_missing_or_empty_layout_returns_empty_text(self):
+        self.assertEqual(loop.format_layout_prompt({}), "")
+        self.assertEqual(loop.format_layout_prompt(None), "")
+
+    def test_clean_layout_block_has_numbers_and_ok_notes(self):
+        text = loop.format_layout_prompt(self._clean_layout())
+        self.assertIn("World-space layout measured by the harness", text)
+        self.assertIn("z_min = 0.0 m", text)
+        self.assertIn("OK: the lowest point touches the ground plane", text)
+        self.assertIn("Orientation OK", text)
+        self.assertIn("Connectivity OK", text)
+        self.assertIn("No two parts overlap", text)
+        self.assertIn("Top: min=(-0.5, -0.5, 0.72) max=(0.5, 0.5, 0.78)", text)
+
+    def test_problem_layout_block_lists_inverted_floating_and_overlap(self):
+        layout = self._clean_layout()
+        layout.update({
+            "z_min": 1.75, "floating": True,
+            "support": {"evaluated": True, "inverted_support": True, "band_fraction": 0.15,
+                        "bottom_area": 1.0, "bottom_parts": 1, "top_area": 0.0064, "top_parts": 1},
+            "floating_parts": [{
+                "name": "Leg3", "gap": 0.18, "toward": "Leg0", "gap_vector": [0.0, 0.0, 0.18],
+                "move": "move Leg3 down by 0.180 m to touch Leg0",
+            }],
+            "overlaps": [{"a": "Top", "b": "Leg0", "volume": 0.0038, "ratio": 0.857}],
+        })
+        text = loop.format_layout_prompt(layout)
+        self.assertIn("floats 1.750 m ABOVE the ground plane", text)
+        self.assertIn("UPSIDE DOWN", text)
+        self.assertIn("floating_part", text)
+        self.assertIn("move Leg3 down by 0.180 m to touch Leg0", text)
+        self.assertIn("Top and Leg0: overlap volume 0.0038 m^3 (86% of the smaller part)", text)
+
+
 if __name__ == "__main__":
     unittest.main()

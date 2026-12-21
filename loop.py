@@ -50,6 +50,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import cli_util  # noqa: E402
 import geometry_diag  # noqa: E402
 import judge as judge_mod  # noqa: E402
 
@@ -112,14 +113,8 @@ Answer with one fenced ```python code block that contains the complete new scrip
 
 def validate_args(args):
     """Reject out-of-range CLI values with a clear message."""
-    for name in ("max_rounds", "timeout", "res", "samples"):
-        value = getattr(args, name)
-        if value <= 0:
-            raise SystemExit(f"--{name.replace('_', '-')} must be greater than 0, got {value}.")
-    if args.target_size <= 0:
-        raise SystemExit(f"--target-size must be greater than 0, got {args.target_size}.")
-    if not 1 <= args.min_score <= 10:
-        raise SystemExit(f"--min-score must be between 1 and 10, got {args.min_score}.")
+    cli_util.require_positive(args, ("max_rounds", "timeout", "res", "samples", "target_size"))
+    cli_util.require_range(args, "min_score", 1, 10)
 
 
 def strip_rule_block(text):
@@ -463,6 +458,87 @@ def chat_completion(cfg, system_prompt, user_prompt, *, temperature=0.1, max_tok
     return content
 
 
+def format_layout_prompt(layout):
+    """Text block with measured layout facts for the LLM repair prompt ('' if none)."""
+    if not layout:
+        return ""
+    lines = [
+        "World-space layout measured by the harness after the last run "
+        "(Z is up, ground plane is Z = 0, all numbers in meters):",
+        f"- lowest point z_min = {layout.get('z_min')} m, highest point z_max = {layout.get('z_max')} m, "
+        f"height = {layout.get('height')} m, ground tolerance = {layout.get('ground_tolerance')} m",
+    ]
+    if layout.get("below_ground"):
+        gap = abs(float(layout.get("z_min") or 0.0))
+        lines.append(
+            f"- BAD: the model goes {gap:.3f} m BELOW the ground plane. "
+            f"Move every part UP by +{gap:.3f} m (add {gap:.3f} to every z position)."
+        )
+    elif layout.get("floating"):
+        gap = float(layout.get("z_min") or 0.0)
+        lines.append(
+            f"- BAD: the model floats {gap:.3f} m ABOVE the ground plane. "
+            f"Move every part DOWN by {gap:.3f} m (subtract {gap:.3f} from every z position)."
+        )
+    else:
+        lines.append("- OK: the lowest point touches the ground plane (z_min is 0).")
+    support = layout.get("support") or {}
+    if support.get("inverted_support"):
+        band = int(round(100.0 * float(support.get("band_fraction", 0.15))))
+        lines.append(
+            f"- BAD (inverted_support): the model stands UPSIDE DOWN. The lowest {band}% of the height "
+            f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
+            f"the highest {band}% only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
+            "A table or chair has its big flat part (tabletop, seat) at the TOP and four small legs/feet at the BOTTOM. "
+            "Turn the model the right way up: legs go from z_min = 0 up to the underside of the tabletop, "
+            "and the tabletop is the highest part (its z_max = overall z_max)."
+        )
+    elif support.get("evaluated"):
+        lines.append(
+            f"- Orientation OK: bottom {support.get('band_fraction')} band footprint area "
+            f"{support.get('bottom_area')} m^2, top band {support.get('top_area')} m^2 "
+            "(small supports at the bottom, big flat part at the top)."
+        )
+    floating_parts = layout.get("floating_parts") or []
+    if floating_parts:
+        lines.append(
+            "- BAD (floating_part): these parts touch neither the ground nor a grounded part "
+            "(bounding-box contact is checked with a small tolerance):"
+        )
+        for item in floating_parts[:6]:
+            lines.append(
+                f"  * {item.get('name')}: gap {item.get('gap')} m to {item.get('toward')} (gap vector "
+                f"{item.get('gap_vector')}). Fix: {item.get('move')}."
+            )
+    elif layout.get("connectivity", {}).get("evaluated"):
+        lines.append("- Connectivity OK: every part touches the ground or a part that is grounded.")
+    overlaps = layout.get("overlaps") or []
+    if overlaps:
+        lines.append("- Parts whose bounding boxes overlap (deep overlaps mean one part is hidden inside another):")
+        for item in overlaps[:6]:
+            percent = int(round(100.0 * float(item.get("ratio", 0.0))))
+            lines.append(
+                f"  * {item.get('a')} and {item.get('b')}: overlap volume {item.get('volume')} m^3 "
+                f"({percent}% of the smaller part)"
+            )
+    else:
+        lines.append("- No two parts overlap.")
+    shells = layout.get("shells") or []
+    if shells:
+        lines.append("- World-space bounding box of each part (min x, y, z / max x, y, z):")
+        for shell in shells[:12]:
+            mn = shell.get("bbox_min") or [0, 0, 0]
+            mx = shell.get("bbox_max") or [0, 0, 0]
+            lines.append(
+                f"  * {shell.get('name')}: min=({mn[0]}, {mn[1]}, {mn[2]}) max=({mx[0]}, {mx[1]}, {mx[2]})"
+            )
+        lines.append(
+            "Use these numbers instead of guessing. Check every part: a tabletop must sit ON TOP of the legs "
+            "(its z_min near the leg z_max), the legs must reach down to z = 0, nothing may go below z = 0."
+        )
+    return "\n".join(lines)
+
+
 def llm_fix(script_text, report, cfg, task="", history=None):
     """Return (new_script, description) or (None, reason)."""
     user_blocks = []
@@ -481,87 +557,9 @@ def llm_fix(script_text, report, cfg, task="", history=None):
             "Problems: " + "; ".join(verdict.get("problems") or ["none"]) + "\n"
             "Fix hint: " + (verdict.get("fix") or "none")
         )
-    layout = report.get("layout") or {}
-    if layout:
-        layout_lines = [
-            "World-space layout measured by the harness after the last run "
-            "(Z is up, ground plane is Z = 0, all numbers in meters):",
-            f"- lowest point z_min = {layout.get('z_min')} m, highest point z_max = {layout.get('z_max')} m, "
-            f"height = {layout.get('height')} m, ground tolerance = {layout.get('ground_tolerance')} m",
-        ]
-        if layout.get("below_ground"):
-            gap = abs(float(layout.get("z_min") or 0.0))
-            layout_lines.append(
-                f"- BAD: the model goes {gap:.3f} m BELOW the ground plane. "
-                f"Move every part UP by +{gap:.3f} m (add {gap:.3f} to every z position)."
-            )
-        elif layout.get("floating"):
-            gap = float(layout.get("z_min") or 0.0)
-            layout_lines.append(
-                f"- BAD: the model floats {gap:.3f} m ABOVE the ground plane. "
-                f"Move every part DOWN by {gap:.3f} m (subtract {gap:.3f} from every z position)."
-            )
-        else:
-            layout_lines.append("- OK: the lowest point touches the ground plane (z_min is 0).")
-        support = layout.get("support") or {}
-        if support.get("inverted_support"):
-            band = int(round(100.0 * float(support.get("band_fraction", 0.15))))
-            layout_lines.append(
-                f"- BAD (inverted_support): the model stands UPSIDE DOWN. The lowest {band}% of the height "
-                f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
-                f"the highest {band}% only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
-                "A table or chair has its big flat part (tabletop, seat) at the TOP and four small legs/feet at the BOTTOM. "
-                "Turn the model the right way up: legs go from z_min = 0 up to the underside of the tabletop, "
-                "and the tabletop is the highest part (its z_max = overall z_max)."
-            )
-        elif support.get("evaluated"):
-            layout_lines.append(
-                f"- Orientation OK: bottom {support.get('band_fraction')} band footprint area "
-                f"{support.get('bottom_area')} m^2, top band {support.get('top_area')} m^2 "
-                "(small supports at the bottom, big flat part at the top)."
-            )
-        floating_parts = layout.get("floating_parts") or []
-        if floating_parts:
-            layout_lines.append(
-                "- BAD (floating_part): these parts touch neither the ground nor a grounded part "
-                "(bounding-box contact is checked with a small tolerance):"
-            )
-            for item in floating_parts[:6]:
-                layout_lines.append(
-                    f"  * {item.get('name')}: gap {item.get('gap')} m to {item.get('toward')} (gap vector "
-                    f"{item.get('gap_vector')}). Fix: {item.get('move')}."
-                )
-        elif layout.get("connectivity", {}).get("evaluated"):
-            layout_lines.append(
-                "- Connectivity OK: every part touches the ground or a part that is grounded."
-            )
-        overlaps = layout.get("overlaps") or []
-        if overlaps:
-            layout_lines.append(
-                "- Parts whose bounding boxes overlap (deep overlaps mean one part is hidden inside another):"
-            )
-            for item in overlaps[:6]:
-                percent = int(round(100.0 * float(item.get("ratio", 0.0))))
-                layout_lines.append(
-                    f"  * {item.get('a')} and {item.get('b')}: overlap volume {item.get('volume')} m^3 "
-                    f"({percent}% of the smaller part)"
-                )
-        else:
-            layout_lines.append("- No two parts overlap.")
-        shells = layout.get("shells") or []
-        if shells:
-            layout_lines.append("- World-space bounding box of each part (min x, y, z / max x, y, z):")
-            for shell in shells[:12]:
-                mn = shell.get("bbox_min") or [0, 0, 0]
-                mx = shell.get("bbox_max") or [0, 0, 0]
-                layout_lines.append(
-                    f"  * {shell.get('name')}: min=({mn[0]}, {mn[1]}, {mn[2]}) max=({mx[0]}, {mx[1]}, {mx[2]})"
-                )
-            layout_lines.append(
-                "Use these numbers instead of guessing. Check every part: a tabletop must sit ON TOP of the legs "
-                "(its z_min near the leg z_max), the legs must reach down to z = 0, nothing may go below z = 0."
-            )
-        user_blocks.append("\n".join(layout_lines))
+    layout_block = format_layout_prompt(report.get("layout") or {})
+    if layout_block:
+        user_blocks.append(layout_block)
     user_blocks += [
         "Checks that must pass: " + json.dumps(report.get("checks", {})),
         "Report from the last run:",
