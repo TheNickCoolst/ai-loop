@@ -74,6 +74,7 @@ Fixers (`--fixer auto|rules|llm`):
   - wrong size → scales the model to `--target-size` (default 1.0 m).
   - model below or above the ground → moves all objects so the lowest point is at Z = 0.
   - floating parts → moves whole objects by the measured gap vector (`floating_parts[].gap_vector`), e.g. the tabletop down by 0.20 m onto the legs. It only does this when every shell of the moved object belongs to the floating part; a part of a multi-shell object (a floating handle of a mug) is left for the LLM fixer.
+  The fix block saves its rules in `# auto-fix-state: {...}`, so a later round keeps fixes that already worked (for example Solidify or the ground shift) and adds new moves to earlier move vectors.
   It cannot repair a script error, a scene without a mesh, or a wrong shape. Then the loop stops with a message.
 - `llm` — any OpenAI-compatible endpoint. The model gets the current script, the report JSON and the mesh rules, and returns a complete new script.
 
@@ -124,6 +125,8 @@ python3 ai-loop/batch_preflight.py "my_models/*.py" --json --out ai-loop/out/pre
 `batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. Exit code 0 when every script passes, 1 when one fails or nothing matched. `run.py` finds Blender via `--blender`, `BLENDER_BIN`, `Blender.app` next to `ai-loop/`, `/Applications/Blender.app` or `blender` in `PATH`.
 
 `tests/test_batch_preflight.py` covers globs, timeouts, broken JSON, empty matches and exit codes with a mocked subprocess, plus one real Blender smoke test on `example_table.py` that is skipped when no Blender binary is found.
+
+`tests/test_run.py` covers `run.py` itself: `find_blender` lookup order, `parse_report`, `print_summary`, `--diagnose-only`, timeout and error handling, and exit codes. Its real Blender test runs `loop.py --fixer rules` on an open, floating plane script and checks that round 2 passes and `final.py` also passes `run.py`; it is skipped when no Blender binary is found.
 
 ## Build from a text description
 
