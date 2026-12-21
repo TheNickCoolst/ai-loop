@@ -154,14 +154,28 @@ def batch(scripts, out_root, jobs=1, **kwargs):
                 for index, result in future.result():
                     results[index] = result
     passed = sum(1 for item in results if item.get("ok"))
+    failed_entries = [_failed_entry(item) for item in results if not item.get("ok")]
+    if not results:
+        error = "no scripts to check"
+    elif failed_entries:
+        if len(results) == 1:
+            entry = failed_entries[0]
+            error = entry.get("error") or (
+                "preflight failed: " + ", ".join(str(part) for part in entry.get("failed") or ["unknown"])
+            )
+        else:
+            error = f"{len(failed_entries)} of {len(results)} scripts failed"
+    else:
+        error = None
     return {
         "stage": "batch_preflight",
         "ok": bool(results) and passed == len(results),
         "count": len(results),
         "passed": passed,
         "jobs": workers,
-        "failed": [_failed_entry(item) for item in results if not item.get("ok")],
+        "failed": failed_entries,
         "scripts": results,
+        "error": error,
     }
 
 

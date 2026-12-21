@@ -398,8 +398,15 @@ def json_summary(*, description, renders_dir, model, verdict=None, error=None,
     return cli_util._json_safe(summary)
 
 
+class _JudgeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Ask a vision model if renders match a description.")
+    raw_argv = list(sys.argv[1:])
+    json_mode = "--json" in raw_argv
+    parser = _JudgeArgumentParser(description="Ask a vision model if renders match a description.")
     parser.add_argument("description")
     parser.add_argument("renders", help="folder with front.png, right.png, back.png, iso.png")
     parser.add_argument("--url", default=os.environ.get("BLENDER_AI_VISION_URL", ""))
@@ -408,7 +415,21 @@ def main():
     parser.add_argument("--report", default="", help="optional report.json; its layout facts go into the judge prompt")
     parser.add_argument("--json", action="store_true",
                         help="print one clean JSON summary on stdout; errors stay valid JSON with exit 1")
-    args = parser.parse_args()
+    try:
+        args = parser.parse_args()
+    except ValueError as exc:
+        if json_mode:
+            description = raw_argv[0] if raw_argv and not raw_argv[0].startswith("-") else ""
+            renders_dir = raw_argv[1] if len(raw_argv) > 1 and not raw_argv[1].startswith("-") else ""
+            summary = json_summary(
+                description=description, renders_dir=renders_dir,
+                model=os.environ.get("BLENDER_AI_VISION_MODEL", ""),
+                error=str(exc), failed=["config"],
+            )
+            cli_util.print_json(summary)
+            return 1
+        parser.print_usage(sys.stderr)
+        parser.exit(2, f"{parser.prog}: error: {exc}\n")
 
     def fail(message, failed=()):
         if args.json:

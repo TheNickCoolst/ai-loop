@@ -113,6 +113,22 @@ def write_json_file(path, data):
     return None
 
 
+def _preflight_error(script, out_dir, error, returncode=None):
+    return {
+        "stage": "preflight",
+        "script": script,
+        "out_dir": out_dir,
+        "ok": False,
+        "checks": {},
+        "failed": ["build"],
+        "layout": {},
+        "warnings": [],
+        "error": error,
+        "dimensions": [],
+        "blender_returncode": returncode,
+    }
+
+
 def json_summary(*, script, out_dir, fixer=None, judge_model=None, passed_flag=False,
                  stop_reason="", rounds=(), checks=None, warnings=None, final_path=None,
                  history_path=None, failed=(), error=None):
@@ -192,20 +208,7 @@ def diagnose_only(args, start_script):
         os.makedirs(round_dir, exist_ok=True)
         shutil.copyfile(start_script, round_script)
     except OSError as exc:
-        summary = {
-            "stage": "preflight",
-            "ok": False,
-            "checks": {},
-            "failed": ["build"],
-            "layout": {},
-            "warnings": [],
-            "error": f"cannot prepare preflight: {exc}",
-            "dimensions": [],
-            "script": start_script,
-            "out_dir": out_dir,
-            "blender_returncode": None,
-        }
-        _print_json(summary)
+        _print_json(_preflight_error(start_script, out_dir, f"cannot prepare preflight: {exc}"))
         return 1
     report = run_round(round_script, round_dir, args)
     summary = geometry_diag.preflight_report(report)
@@ -243,8 +246,33 @@ def run_round(script_path, round_dir, args):
     return report
 
 
+class _LoopArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def _timeout_error(report):
+    if not isinstance(report, dict):
+        return None
+    text = str(report.get("error") or "").strip()
+    if "timed out" not in text.lower():
+        return None
+    marker = "Blender timed out"
+    index = text.find(marker)
+    if index >= 0:
+        tail = text[index:]
+        for separator in ('"', "\n"):
+            if separator in tail:
+                tail = tail.split(separator, 1)[0]
+        return tail.strip() or marker
+    return marker
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    raw_argv = list(sys.argv[1:])
+    json_mode = "--json" in raw_argv
+    diagnose_mode = "--diagnose-only" in raw_argv
+    parser = _LoopArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("script", help="Blender bpy build script to start from")
     parser.add_argument("--out", help="output folder (default: ai-loop/out/<script name>-loop)")
     parser.add_argument("--max-rounds", type=int, default=5, help="maximum Blender runs (default 5)")
@@ -265,13 +293,34 @@ def main():
                         help="pre-flight check only: one Blender run, compact JSON, no fixer, no LLM, no vision judge")
     parser.add_argument("--json", action="store_true",
                         help="print one clean JSON summary on stdout; progress lines go to stderr")
-    args = parser.parse_args()
-    validate_args(args)
+    try:
+        args = parser.parse_args()
+    except ValueError as exc:
+        if json_mode:
+            script = os.path.abspath(raw_argv[0]) if raw_argv and not raw_argv[0].startswith("-") else ""
+            if diagnose_mode:
+                _print_json(_preflight_error(script, "", str(exc)))
+            else:
+                _print_json(json_summary(script=script, out_dir="", failed=["config"], error=str(exc)))
+            return 1
+        parser.print_usage(sys.stderr)
+        parser.exit(2, f"{parser.prog}: error: {exc}\n")
 
     start_script = os.path.abspath(args.script)
     stem = os.path.splitext(os.path.basename(start_script))[0]
     out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", stem + "-loop")
     progress_stream = sys.stderr if args.json else sys.stdout
+    try:
+        validate_args(args)
+    except SystemExit as exc:
+        message = str(exc) or "invalid command line arguments"
+        if json_mode:
+            if diagnose_mode:
+                _print_json(_preflight_error(start_script, out_dir, message))
+            else:
+                _print_json(json_summary(script=start_script, out_dir=out_dir, failed=["config"], error=message))
+            return 1
+        raise
 
     def say(message):
         print(message, file=progress_stream, flush=True)
@@ -290,6 +339,9 @@ def main():
 
     if not os.path.exists(start_script):
         message = f"build script not found: {start_script}"
+        if args.diagnose_only:
+            _print_json(_preflight_error(start_script, out_dir, message))
+            return 1
         if args.json:
             return fail(message, ["input"])
         raise SystemExit(message)
@@ -355,6 +407,7 @@ def main():
     last_report = None
     last_checks_ok = False
     last_judge_ok = True
+    failure_error = None
 
     for round_index in range(1, args.max_rounds + 1):
         round_dir = os.path.join(out_dir, f"round_{round_index}")
@@ -389,6 +442,15 @@ def main():
             "fix": None,
             "stop": None,
         }
+
+        timeout_error = _timeout_error(report)
+        if timeout_error:
+            stop_reason = "Blender timed out"
+            failure_error = timeout_error
+            entry["stop"] = stop_reason
+            print_round(round_index, args.max_rounds, report, fix_reason=stop_reason, stream=progress_stream)
+            history.append(entry)
+            break
 
         verdict = None
         judge_ok = True
@@ -517,7 +579,7 @@ def main():
     if error:
         artifact_errors.append(error)
     artifact_error = "; ".join(artifact_errors) if artifact_errors else None
-    result_ok = ok and artifact_error is None
+    result_ok = ok and artifact_error is None and failure_error is None
 
     last_checks = last_report.get("checks") if isinstance(last_report, dict) and isinstance(last_report.get("checks"), dict) else {}
     last_warnings = last_report.get("warnings") if isinstance(last_report, dict) and isinstance(last_report.get("warnings"), list) else []
@@ -544,7 +606,7 @@ def main():
         script=start_script, out_dir=out_dir, fixer=fixer_name, judge_model=judge_model,
         passed_flag=ok, stop_reason=stop_reason, rounds=history, checks=last_checks,
         warnings=last_warnings, final_path=final_path, history_path=history_path,
-        failed=failed, error=artifact_error,
+        failed=failed, error=artifact_error or failure_error,
     )
     if args.json:
         _print_json(summary)

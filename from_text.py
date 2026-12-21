@@ -244,6 +244,7 @@ def main():
                 "--min-score", str(args.min_score)]
         if judge_key:
             cmd += ["--judge-key", judge_key]
+    child_output = ""
     try:
         if args.json:
             proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
@@ -262,6 +263,8 @@ def main():
     loop_rc = proc.returncode
     if loop_rc != 0:
         error = f"loop.py exited with code {loop_rc}"
+        if "timed out" in child_output.lower():
+            error += " (Blender timed out)"
         return fail(out_dir, cfg, judge_model, ["loop"], error,
                     start_script=start_path, loop_rc=loop_rc)
     if args.json:
