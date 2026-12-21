@@ -483,6 +483,10 @@ class JsonContractTests(unittest.TestCase):
                     from_text,
                     ["from_text.py", "a mug", "--out", out, "--keep-rounds", "0", "--json"],
                 ),
+                ("from_text.py", "invalid max-rounds"): lambda: _call(
+                    from_text,
+                    ["from_text.py", "a mug", "--out", out, "--max-rounds", "0", "--json"],
+                ),
                 ("from_text.py", "timeout"): from_text_timeout,
                 ("batch_preflight.py", "missing input file"): lambda: _call(
                     batch_preflight,
