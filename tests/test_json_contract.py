@@ -463,6 +463,14 @@ class JsonContractTests(unittest.TestCase):
                     loop, ["loop.py", script, "--out", out, "--res", "abc", "--json"]
                 ),
                 ("loop.py", "timeout"): loop_timeout,
+                ("loop.py", "invalid keep-rounds"): lambda: _call(
+                    loop,
+                    ["loop.py", script, "--out", out, "--keep-rounds", "0", "--json"],
+                ),
+                ("loop.py", "invalid max-rounds"): lambda: _call(
+                    loop,
+                    ["loop.py", script, "--out", out, "--max-rounds", "0", "--json"],
+                ),
                 ("judge.py", "missing input file"): lambda: _call(
                     judge,
                     ["judge.py", "a mug", os.path.join(tmp, "no-renders"),
