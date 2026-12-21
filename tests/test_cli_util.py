@@ -1,12 +1,14 @@
 """Unit tests for the shared cli_util strict JSON/UTF-8 helpers."""
 
 import contextlib
+import email.utils
 import importlib.util
 import io
 import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 
 
 def _load(name, filename):
@@ -98,6 +100,24 @@ class CliUtilTests(unittest.TestCase):
                 cli_util.read_utf8_json(path, require_object=True)
             with self.assertRaises(OSError):
                 cli_util.read_utf8_json(os.path.join(tmp, "missing.json"))
+
+    def test_retry_after_seconds_reads_seconds_dates_and_caps(self):
+        exc = type("Exc", (), {"headers": {"Retry-After": "2.5"}})()
+        self.assertEqual(cli_util.retry_after_seconds(exc), 2.5)
+        self.assertEqual(cli_util.retry_after_seconds(exc, max_seconds=1.0), 1.0)
+        date = email.utils.format_datetime(datetime.now(timezone.utc) + timedelta(seconds=30), usegmt=True)
+        dated = type("Exc", (), {"headers": {"Retry-After": date}})()
+        seconds = cli_util.retry_after_seconds(dated)
+        self.assertIsNotNone(seconds)
+        self.assertTrue(20.0 <= seconds <= 35.0, seconds)
+        self.assertEqual(cli_util.retry_after_seconds(type("Exc", (), {"headers": {}})(), 7.0), 7.0)
+        self.assertIsNone(cli_util.retry_after_seconds(
+            type("Exc", (), {"headers": {"Retry-After": "soon"}})(), None
+        ))
+        self.assertEqual(cli_util.retry_after_seconds(
+            type("Exc", (), {"headers": {"Retry-After": "-5"}})(), None
+        ), 0.0)
+        self.assertIsNone(cli_util.retry_after_seconds(object(), None))
 
     def test_finite_number_and_validation_helpers(self):
         self.assertEqual(cli_util.finite_number("bad", 3.0), 3.0)

@@ -82,6 +82,7 @@ def chat_completion(cfg, system_prompt, user_prompt, *, temperature=0.1, max_tok
     data = None
     last_exc = None
     for attempt in range(3):
+        retry_delay = None
         try:
             with urllib.request.urlopen(request, timeout=180) as response:
                 raw_bytes = response.read(MAX_REPLY_BYTES + 1)
@@ -113,10 +114,13 @@ def chat_completion(cfg, system_prompt, user_prompt, *, temperature=0.1, max_tok
                 last_exc += f": {body_text}"
             if exc.code not in (408, 409, 425, 429, 500, 502, 503, 504):
                 break
+            retry_delay = cli_util.retry_after_seconds(exc)
         except NETWORK_ERRORS as exc:
             last_exc = exc
         if attempt < 2:
-            time.sleep(1.5 * (attempt + 1))
+            delay = retry_delay if retry_delay is not None else 1.5 * (attempt + 1)
+            if delay > 0:
+                time.sleep(delay)
     if data is None:
         raise RuntimeError(f"LLM endpoint failed: {last_exc}")
     try:

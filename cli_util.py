@@ -1,7 +1,9 @@
 """Shared CLI validation and strict JSON/UTF-8 helpers for the ai-loop scripts."""
 
+import email.utils
 import json
 import math
+from datetime import datetime, timezone
 
 
 def _flag(name):
@@ -22,6 +24,39 @@ def finite_number(value, default=0.0):
     """Return a finite float, or `default` for missing/non-finite values."""
     number = _finite_number(value)
     return default if number is None else number
+
+
+def retry_after_seconds(exc, default=None, max_seconds=60.0):
+    """Read an HTTP Retry-After header (seconds or HTTP date) from an HTTP error."""
+    headers = getattr(exc, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return default
+    try:
+        value = headers.get("Retry-After")
+    except (AttributeError, TypeError):
+        return default
+    if value is None:
+        return default
+    text = str(value).strip()
+    seconds = None
+    try:
+        seconds = float(text)
+    except (TypeError, ValueError):
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return default
+        if when is None:
+            return default
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return default
+    seconds = max(0.0, seconds)
+    if max_seconds is not None:
+        seconds = min(seconds, max_seconds)
+    return seconds
 
 
 def require_positive(args, names):

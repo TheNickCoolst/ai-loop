@@ -121,7 +121,8 @@ class JudgeRendersRobustnessTests(unittest.TestCase):
                 with open(render, "wb") as handle:
                     handle.write(VALID_PNG)
                 paths = [render]
-            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                    mock.patch.object(judge.time, "sleep"):
                 return judge.judge_renders("a mug", paths, "http://x/v1", "vision", key="k")
 
     def test_fenced_verdict_with_odd_fields_is_normalized(self):
@@ -200,6 +201,50 @@ class JudgeRendersRobustnessTests(unittest.TestCase):
         self.assertNotIn("lowest point z_min", prompt)
         self.assertIsNone(re.search(r"(?i)\b(nan|inf)\b", prompt))
 
+    def test_retries_transient_errors_and_retry_after_then_succeeds(self):
+        replies = [
+            urllib.error.HTTPError(
+                "http://x", 429, "Too Many Requests", {"Retry-After": "2"}, None
+            ),
+            urllib.error.HTTPError("http://x", 503, "Down", {}, None),
+            _content_response(""),
+            _FakeResponse(b"not json"),
+            _content_response('{"matches": true, "score": 9, "problems": [], "fix": ""}'),
+        ]
+        calls = {"n": 0}
+
+        def fake_urlopen(request, timeout=0):
+            item = replies.pop(0)
+            calls["n"] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with tempfile.TemporaryDirectory() as tmp:
+            render = os.path.join(tmp, "front.png")
+            with open(render, "wb") as handle:
+                handle.write(VALID_PNG)
+            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                    mock.patch.object(judge.time, "sleep") as sleep:
+                verdict = judge.judge_renders("a mug", [render], "http://x/v1", "vision", key="k")
+        self.assertIsNone(verdict["error"])
+        self.assertTrue(verdict["matches"])
+        self.assertEqual(verdict["score"], 9)
+        self.assertEqual(calls["n"], 5)
+        self.assertEqual(sleep.call_args_list[0].args[0], 2.0)
+        self.assertEqual(sleep.call_count, 4)
+
+    def test_non_retryable_http_error_stops_immediately(self):
+        calls = {"n": 0}
+
+        def fake_urlopen(request, timeout=0):
+            calls["n"] += 1
+            raise urllib.error.HTTPError("http://x", 400, "Bad Request", {}, None)
+
+        verdict = self._call(fake_urlopen)
+        self.assertIn("judge endpoint failed", verdict["error"])
+        self.assertEqual(calls["n"], 1)
+
     def test_non_string_description_does_not_crash(self):
         prompt = judge.judge_prompt_for(123, None)
         self.assertIn("do NOT ask for a hollow interior", prompt)
@@ -243,6 +288,7 @@ class JudgeCliTests(unittest.TestCase):
         patches = [
             mock.patch.object(judge.sys, "argv", ["judge.py", *argv]),
             mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(judge.time, "sleep"),
         ]
         if fake_urlopen is not None:
             patches.append(mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen))
