@@ -54,6 +54,14 @@ def parse_report(output):
         return None
 
 
+def validate_args(args):
+    """Reject out-of-range CLI values with a clear message."""
+    for name in ("res", "samples", "timeout"):
+        value = getattr(args, name)
+        if value <= 0:
+            raise SystemExit(f"--{name} must be greater than 0, got {value}.")
+
+
 def print_summary(report, out_dir, script):
     print(f"Build: {script}")
     if report.get("error"):
@@ -106,6 +114,7 @@ def main():
     parser.add_argument("--diagnose-only", action="store_true",
                         help="print only a compact pre-flight JSON (build, on_ground, upright, connected, overlaps)")
     args = parser.parse_args()
+    validate_args(args)
 
     script = os.path.abspath(args.script)
     if not os.path.exists(script):

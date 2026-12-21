@@ -95,6 +95,95 @@ GREEN_VERDICT = json.dumps({
     "fix": "",
 })
 
+REJECT_VERDICT = json.dumps({
+    "matches": False,
+    "score": 4,
+    "problems": ["legs look too thin"],
+    "fix": "make the legs thicker",
+})
+
+BROKEN_TABLE_SCRIPT = """import bmesh
+import bpy
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+bm = bmesh.new()
+
+
+def add_box(cx, cy, cz, sx, sy, sz):
+    result = bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=result["verts"])
+    bmesh.ops.translate(bm, vec=(cx, cy, cz), verts=result["verts"])
+
+
+# upside-down table: big tabletop on the ground, legs pointing up
+add_box(0.0, 0.0, 0.03, 1.0, 1.0, 0.06)
+for x, y in ((0.42, 0.42), (0.42, -0.42), (-0.42, 0.42)):
+    add_box(x, y, 0.39, 0.08, 0.08, 0.66)
+# fourth leg floats in the air above one of the legs
+add_box(0.42, 0.42, 0.93, 0.08, 0.08, 0.06)
+bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+mesh = bpy.data.meshes.new("Table")
+bm.to_mesh(mesh)
+bm.free()
+obj = bpy.data.objects.new("Table", mesh)
+bpy.context.collection.objects.link(obj)
+"""
+
+FIXED_TABLE_SCRIPT = """import bmesh
+import bpy
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+bm = bmesh.new()
+
+
+def add_box(cx, cy, cz, sx, sy, sz):
+    result = bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=result["verts"])
+    bmesh.ops.translate(bm, vec=(cx, cy, cz), verts=result["verts"])
+
+
+# upright table: thin tabletop at the top, four legs from z = 0
+top_z = 0.72
+add_box(0.0, 0.0, top_z + 0.03, 1.0, 1.0, 0.06)
+for x, y in ((0.42, 0.42), (0.42, -0.42), (-0.42, 0.42), (-0.42, -0.42)):
+    add_box(x, y, top_z / 2.0, 0.08, 0.08, top_z)
+bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+mesh = bpy.data.meshes.new("Table")
+bm.to_mesh(mesh)
+bm.free()
+obj = bpy.data.objects.new("Table", mesh)
+bpy.context.collection.objects.link(obj)
+"""
+
+FIXED_TABLE_THICK_LEGS_SCRIPT = """import bmesh
+import bpy
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+bm = bmesh.new()
+
+
+def add_box(cx, cy, cz, sx, sy, sz):
+    result = bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=result["verts"])
+    bmesh.ops.translate(bm, vec=(cx, cy, cz), verts=result["verts"])
+
+
+# upright table with thicker legs after the vision judge complaint
+top_z = 0.72
+add_box(0.0, 0.0, top_z + 0.03, 1.0, 1.0, 0.06)
+for x, y in ((0.42, 0.42), (0.42, -0.42), (-0.42, 0.42), (-0.42, -0.42)):
+    add_box(x, y, top_z / 2.0, 0.10, 0.10, top_z)
+bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+mesh = bpy.data.meshes.new("Table")
+bm.to_mesh(mesh)
+bm.free()
+obj = bpy.data.objects.new("Table", mesh)
+bpy.context.collection.objects.link(obj)
+"""
+
 
 class _FakeOpenAIHandler(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -284,6 +373,131 @@ class RealBlenderTextToModelTests(unittest.TestCase):
                 raw = base64.b64decode(url.split(",", 1)[1])
                 self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
                 self.assertGreater(len(raw), 100)
+
+
+    def test_table_orientation_floating_leg_and_judge_rejection_loop(self):
+        table_description = "a simple wooden table with four legs"
+        self.server.text_replies = [
+            "First table script:\n```python\n" + BROKEN_TABLE_SCRIPT + "```\n",
+            "Fixed table script:\n```python\n" + FIXED_TABLE_SCRIPT + "```\n",
+            "Thicker legs:\n```python\n" + FIXED_TABLE_THICK_LEGS_SCRIPT + "```\n",
+        ]
+        self.server.vision_replies = [REJECT_VERDICT, GREEN_VERDICT]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "out")
+            argv = [
+                "from_text.py", table_description,
+                "--out", out_dir,
+                "--max-rounds", "4",
+                "--res", "64",
+                "--samples", "2",
+                "--timeout", "180",
+                "--llm-url", self.llm_url,
+                "--llm-model", "fake-text",
+                "--judge-url", self.vision_url,
+                "--judge-model", "fake-vision",
+                "--min-score", "7",
+            ]
+            env = dict(os.environ, BLENDER_BIN=BLENDER)
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(from_text.sys, "argv", argv), \
+                    redirect_stdout(io.StringIO()):
+                code = from_text.main()
+            self.assertEqual(code, 0)
+
+            # Round 1: upside-down table + floating leg, measured by real Blender.
+            with open(os.path.join(out_dir, "round_1", "report.json"), encoding="utf-8") as handle:
+                first = json.load(handle)
+            self.assertTrue(first["ok"])
+            self.assertEqual(first["dimensions"], [1.0, 1.0, 0.96])
+            self.assertTrue(first["checks"]["on_ground"])
+            self.assertTrue(first["checks"]["watertight"])
+            self.assertFalse(first["checks"]["upright"])
+            self.assertFalse(first["checks"]["connected"])
+            layout = first["layout"]
+            self.assertTrue(layout["support"]["evaluated"])
+            self.assertTrue(layout["support"]["inverted_support"])
+            self.assertEqual(len(layout["floating_parts"]), 1)
+            floating = layout["floating_parts"][0]
+            self.assertAlmostEqual(floating["gap"], 0.18, places=3)
+            self.assertEqual(floating["direction"], "down")
+            self.assertIn("down by 0.180 m", floating["move"])
+            self.assertEqual(len(first["renders"]), 4)
+
+            # Repair prompt carries the measured orientation and floating facts.
+            text_requests = self._text_requests()
+            self.assertEqual(len(text_requests), 3)
+            repair_prompt = text_requests[1]["body"]["messages"][1]["content"]
+            self.assertIn("inverted_support", repair_prompt)
+            self.assertIn("UPSIDE DOWN", repair_prompt)
+            self.assertIn("floating_part", repair_prompt)
+            self.assertIn("down by 0.180 m", repair_prompt)
+
+            # Round 2: fixed upright table passes geometry checks but the judge rejects it.
+            with open(os.path.join(out_dir, "round_2", "report.json"), encoding="utf-8") as handle:
+                second = json.load(handle)
+            self.assertTrue(all(second["checks"].values()), second["checks"])
+            self.assertEqual(second["dimensions"], [1.0, 1.0, 0.78])
+            self.assertFalse(second["layout"]["support"]["inverted_support"])
+            self.assertEqual(second["layout"]["floating_parts"], [])
+            self.assertEqual(len(second["renders"]), 4)
+            with open(os.path.join(out_dir, "round_2", "judge.json"), encoding="utf-8") as handle:
+                rejected = json.load(handle)
+            self.assertFalse(rejected["matches"])
+            self.assertEqual(rejected["score"], 4)
+
+            # Judge feedback reaches the text model for the third script.
+            judge_prompt = text_requests[2]["body"]["messages"][1]["content"]
+            self.assertIn("vision judge", judge_prompt.lower())
+            self.assertIn("legs look too thin", judge_prompt)
+            self.assertIn("make the legs thicker", judge_prompt)
+            self.assertIn("score 4/10", judge_prompt)
+
+            # Round 3: thicker legs pass checks and the judge.
+            with open(os.path.join(out_dir, "round_3", "report.json"), encoding="utf-8") as handle:
+                third = json.load(handle)
+            self.assertTrue(third["ok"])
+            self.assertTrue(all(third["checks"].values()), third["checks"])
+            self.assertEqual(third["dimensions"], [1.0, 1.0, 0.78])
+            self.assertEqual(len(third["renders"]), 4)
+            with open(os.path.join(out_dir, "round_3", "judge.json"), encoding="utf-8") as handle:
+                accepted = json.load(handle)
+            self.assertTrue(accepted["matches"])
+            self.assertEqual(accepted["score"], 9)
+
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertEqual(history["stop_reason"], "all checks passed and the vision judge agrees")
+            self.assertEqual(len(history["rounds"]), 3)
+            r1, r2, r3 = history["rounds"]
+            self.assertFalse(r1["passed"])
+            self.assertFalse(r1["checks"]["upright"])
+            self.assertFalse(r1["checks"]["connected"])
+            self.assertFalse(r2["passed"])
+            self.assertTrue(all(r2["checks"].values()))
+            self.assertEqual(r2["judge"]["score"], 4)
+            self.assertTrue(r3["passed"])
+            self.assertEqual(r3["judge"]["score"], 9)
+
+            with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), FIXED_TABLE_THICK_LEGS_SCRIPT)
+
+            # Both judge calls got 4 real PNGs; the last round's renders are real files.
+            vision_requests = self._vision_requests()
+            self.assertEqual(len(vision_requests), 2)
+            for vision in vision_requests:
+                user_content = vision["body"]["messages"][1]["content"]
+                images = [part for part in user_content if part.get("type") == "image_url"]
+                self.assertEqual(len(images), 4)
+                for part in images:
+                    url = part["image_url"]["url"]
+                    self.assertTrue(url.startswith("data:image/png;base64,"))
+                    self.assertEqual(base64.b64decode(url.split(",", 1)[1])[:8], b"\x89PNG\r\n\x1a\n")
+            for path in third["renders"]:
+                with open(path, "rb") as handle:
+                    self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
 
 
 if __name__ == "__main__":

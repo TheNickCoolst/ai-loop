@@ -110,6 +110,18 @@ For cups, mugs and vases, the body must be hollow: start from create_cone with c
 Answer with one fenced ```python code block that contains the complete new script and nothing else."""
 
 
+def validate_args(args):
+    """Reject out-of-range CLI values with a clear message."""
+    for name in ("max_rounds", "timeout", "res", "samples"):
+        value = getattr(args, name)
+        if value <= 0:
+            raise SystemExit(f"--{name.replace('_', '-')} must be greater than 0, got {value}.")
+    if args.target_size <= 0:
+        raise SystemExit(f"--target-size must be greater than 0, got {args.target_size}.")
+    if not 1 <= args.min_score <= 10:
+        raise SystemExit(f"--min-score must be between 1 and 10, got {args.min_score}.")
+
+
 def strip_rule_block(text):
     """Remove a previous auto-fix block so fixes do not pile up."""
     pattern = re.compile(r"\n*" + re.escape(RULE_BEGIN) + r".*?" + re.escape(RULE_END) + r"\n*", re.S)
@@ -736,6 +748,7 @@ def main():
     parser.add_argument("--diagnose-only", action="store_true",
                         help="pre-flight check only: one Blender run, compact JSON, no fixer, no LLM, no vision judge")
     args = parser.parse_args()
+    validate_args(args)
 
     start_script = os.path.abspath(args.script)
     if not os.path.exists(start_script):

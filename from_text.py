@@ -81,6 +81,7 @@ def main():
     parser.add_argument("--judge-key", default="", help="vision model key (default: BLENDER_AI_VISION_KEY)")
     parser.add_argument("--min-score", type=int, default=7, help="vision judge score needed to pass (default 7)")
     args = parser.parse_args()
+    loop.validate_args(args)
 
     cfg = {
         "url": args.llm_url or os.environ.get("BLENDER_AI_LLM_URL", ""),
