@@ -196,6 +196,7 @@ The first table lists the keys and the normal exit codes (`0` on success, `1` on
 | `judge.py` | timeout | `1` | `judge (with verdict)` | `error` non-null |
 | `from_text.py` | missing input/config | `1` | `from_text` | `error` non-null |
 | `from_text.py` | broken arguments | `1` | `from_text` | `error` non-null |
+| `from_text.py` | invalid keep-rounds | `1` | `from_text` | `error` non-null |
 | `from_text.py` | timeout | `1` | `from_text` | `error` non-null |
 | `batch_preflight.py` | missing input file | `1` | `batch_preflight (error)` | `error` non-null |
 | `batch_preflight.py` | broken arguments | `1` | `batch_preflight (error)` | `error` non-null |
