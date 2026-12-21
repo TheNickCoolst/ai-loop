@@ -34,19 +34,6 @@ MARK_BEGIN = "===BLENDER_AI_REPORT_BEGIN==="
 MARK_END = "===BLENDER_AI_REPORT_END==="
 
 
-def _finite_or_none(value):
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _finite_number(value, default=0.0):
-    number = _finite_or_none(value)
-    return default if number is None else number
-
-
 def analyze_scene():
     """Mesh checks over all visible mesh objects, modifiers included."""
     scene = bpy.context.scene
@@ -80,7 +67,7 @@ def analyze_scene():
             boundary_edges += sum(1 for e in bm.edges if e.is_boundary)
             loose_verts += sum(1 for v in bm.verts if not v.link_edges)
             for face in bm.faces:
-                area = _finite_or_none(face.calc_area())
+                area = cli_util._finite_number(face.calc_area())
                 if area is None or area < 1e-10:
                     degenerate_faces += 1
 
@@ -99,7 +86,7 @@ def analyze_scene():
                     cur = stack.pop()
                     part_size += 1
                     w = mw @ cur.co
-                    coords = [_finite_or_none(w[axis]) for axis in range(3)]
+                    coords = [cli_util._finite_number(w[axis]) for axis in range(3)]
                     if all(value is not None for value in coords):
                         for axis, value in enumerate(coords):
                             if part_min[axis] is None or value < part_min[axis]:
@@ -124,7 +111,7 @@ def analyze_scene():
 
             for v in bm.verts:
                 w = mw @ v.co
-                coords = [_finite_or_none(w[axis]) for axis in range(3)]
+                coords = [cli_util._finite_number(w[axis]) for axis in range(3)]
                 if any(value is None for value in coords):
                     non_finite_vertices += 1
                     continue
@@ -146,9 +133,9 @@ def analyze_scene():
         size = bb_max - bb_min
     else:
         bb_min = bb_max = size = Vector((0.0, 0.0, 0.0))
-    size_values = [_finite_number(size[axis], 0.0) for axis in range(3)]
-    bb_min_values = [_finite_number(bb_min[axis], 0.0) for axis in range(3)]
-    bb_max_values = [_finite_number(bb_max[axis], 0.0) for axis in range(3)]
+    size_values = [cli_util.finite_number(size[axis], 0.0) for axis in range(3)]
+    bb_min_values = [cli_util.finite_number(bb_min[axis], 0.0) for axis in range(3)]
+    bb_max_values = [cli_util.finite_number(bb_max[axis], 0.0) for axis in range(3)]
 
     layout = geometry_diag.diagnose(Vector(bb_min_values), Vector(bb_max_values), shells)
 
@@ -277,7 +264,7 @@ def _bbox_point(stats, key):
         values = list(raw[:3]) + [0.0] * (3 - min(len(raw), 3))
     else:
         values = [0.0, 0.0, 0.0]
-    return Vector([_finite_number(value, 0.0) for value in values[:3]])
+    return Vector([cli_util.finite_number(value, 0.0) for value in values[:3]])
 
 
 def render_views(out_dir, resolution, samples, stats):
@@ -298,7 +285,7 @@ def render_views(out_dir, resolution, samples, stats):
     minimum = _bbox_point(stats, "bbox_min")
     maximum = _bbox_point(stats, "bbox_max")
     center = (minimum + maximum) * 0.5
-    radius = _finite_number((maximum - minimum).length * 0.5, 0.0)
+    radius = cli_util.finite_number((maximum - minimum).length * 0.5, 0.0)
     radius = max(radius, 0.05)
 
     cam_data = bpy.data.cameras.new("HarnessCam")
@@ -308,8 +295,8 @@ def render_views(out_dir, resolution, samples, stats):
     scene.collection.objects.link(cam)
     scene.camera = cam
 
-    lens = _finite_number(getattr(cam_data, "lens", 50.0), 50.0)
-    sensor = _finite_number(getattr(cam_data, "sensor_width", 36.0), 36.0)
+    lens = cli_util.finite_number(getattr(cam_data, "lens", 50.0), 50.0)
+    sensor = cli_util.finite_number(getattr(cam_data, "sensor_width", 36.0), 36.0)
     if lens <= 0:
         lens = 50.0
     if sensor <= 0:
@@ -320,7 +307,7 @@ def render_views(out_dir, resolution, samples, stats):
     half_sin = math.sin(fov * 0.5)
     if not math.isfinite(half_sin) or half_sin <= 1e-6:
         half_sin = 0.5
-    dist = _finite_number(radius / half_sin * 1.12, radius * 2.0)
+    dist = cli_util.finite_number(radius / half_sin * 1.12, radius * 2.0)
     if dist <= 0:
         dist = max(radius * 2.0, 1.0)
     cam_data.clip_start = max(0.01, dist * 0.01)
@@ -440,8 +427,7 @@ def main():
     report["seconds"] = round(max(0.0, time.time() - start), 2)
     report = _json_safe(report)
     report_path = os.path.join(out_dir, "report.json")
-    with open(report_path, "w", encoding="utf-8") as handle:
-        json.dump(report, handle, indent=2, allow_nan=False)
+    cli_util.write_utf8_json(report_path, report, indent=2)
     print(MARK_BEGIN, flush=True)
     print(json.dumps(report, allow_nan=False), flush=True)
     print(MARK_END, flush=True)

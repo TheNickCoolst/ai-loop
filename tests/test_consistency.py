@@ -105,6 +105,10 @@ class HelpFlagConsistencyTests(unittest.TestCase):
             with self.subTest(script=name):
                 self.assertNotIn("def _json_safe", _read(name))
         self.assertNotIn("def _finite", _read("repair_prompts.py"))
+        harness_text = _read("blender_harness.py")
+        self.assertNotIn("def _finite_or_none", harness_text)
+        self.assertNotIn("def _finite_number", harness_text)
+        self.assertIn("cli_util.write_utf8_json", harness_text)
         self.assertIn("characters omitted", readme)
         self.assertIn("non-PNG render files", readme)
 
@@ -117,7 +121,7 @@ class HelpFlagConsistencyTests(unittest.TestCase):
 class ExampleConsistencyTests(unittest.TestCase):
     def test_examples_compile_and_stay_clean(self):
         paths = sorted(glob.glob(os.path.join(ROOT, "example_*.py")))
-        self.assertEqual(len(paths), 5, "expected five example_*.py scripts")
+        self.assertEqual(len(paths), 6, "expected six example_*.py scripts")
         readme = _read("README.md")
         for path in paths:
             name = os.path.basename(path)
