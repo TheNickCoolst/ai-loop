@@ -267,6 +267,26 @@ def _bbox_point(stats, key):
     return Vector([cli_util.finite_number(value, 0.0) for value in values[:3]])
 
 
+def _render_problem(path):
+    try:
+        size = os.path.getsize(path) if os.path.isfile(path) else 0
+    except OSError:
+        size = 0
+    if size <= 0:
+        return f"render did not write a file: {path}"
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        return f"could not read render {path}: {exc}"
+    problem = cli_util.png_problem(raw)
+    if problem == "not a PNG":
+        return f"render file is not a PNG: {path}"
+    if problem:
+        return f"render PNG is damaged or truncated: {path}"
+    return None
+
+
 def render_views(out_dir, resolution, samples, stats):
     scene = bpy.context.scene
     if not isinstance(stats, dict):
@@ -347,14 +367,16 @@ def render_views(out_dir, resolution, samples, stats):
         path = os.path.join(out_dir, f"{name}.png")
         scene.render.filepath = path
         bpy.ops.render.render(write_still=True)
-        try:
-            size = os.path.getsize(path) if os.path.isfile(path) else 0
-        except OSError:
-            size = 0
-        if size > 0:
+        problem = _render_problem(path)
+        if problem is None:
             rendered.append(path)
         else:
-            stats.setdefault("warnings", []).append(f"render did not write a file: {path}")
+            stats.setdefault("warnings", []).append(problem)
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
     return rendered
 
 

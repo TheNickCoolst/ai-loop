@@ -101,6 +101,15 @@ class CliUtilTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 cli_util.read_utf8_json(os.path.join(tmp, "missing.json"))
 
+    def test_png_problem_detects_empty_non_png_and_truncated_files(self):
+        valid = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 17 + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        self.assertIsNone(cli_util.png_problem(valid))
+        self.assertEqual(cli_util.png_problem(b""), "empty")
+        self.assertEqual(cli_util.png_problem(b"not a png"), "not a PNG")
+        self.assertEqual(cli_util.png_problem(valid[:24]), "damaged or truncated")
+        self.assertEqual(cli_util.png_problem(valid[:-4]), "damaged or truncated")
+        self.assertEqual(cli_util.png_problem(None), "empty")
+
     def test_retry_after_seconds_reads_seconds_dates_and_caps(self):
         exc = type("Exc", (), {"headers": {"Retry-After": "2.5"}})()
         self.assertEqual(cli_util.retry_after_seconds(exc), 2.5)

@@ -16,6 +16,9 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
+VALID_PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 17
+             + b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 if ROOT not in sys.path:
@@ -161,7 +164,7 @@ class FakeBpy:
     def _render(self, write_still=False):
         path = self.scene.render.filepath
         with open(path, "wb") as handle:
-            handle.write(b"fake png")
+            handle.write(VALID_PNG)
 
 
 class FakeMatrix:
@@ -308,7 +311,7 @@ class RenderViewsTests(unittest.TestCase):
             self.assertEqual(names, ["back.png", "front.png", "iso.png", "right.png"])
             for path in rendered:
                 with open(path, "rb") as handle:
-                    self.assertEqual(handle.read(), b"fake png")
+                    self.assertEqual(handle.read(), VALID_PNG)
         self.assertEqual(stats["warnings"][0], "existing")
         self.assertTrue(any("world node setup failed" in note for note in stats["warnings"]))
         self.assertTrue(any("could not set EEVEE render samples" in note for note in stats["warnings"]))
@@ -363,6 +366,23 @@ class RenderViewsTests(unittest.TestCase):
                     rendered = module.render_views(tmp, 64, 2, stats)
                 self.assertEqual(rendered, [])
                 self.assertTrue(any("render did not write a file" in note for note in stats["warnings"]))
+
+    def test_render_views_rejects_truncated_png_and_removes_it(self):
+        scene = Scene(allowed_engines=("BLENDER_EEVEE",))
+        module = _load_harness(FakeBpy(scene))
+
+        def write_partial(write_still=False):
+            with open(scene.render.filepath, "wb") as handle:
+                handle.write(VALID_PNG[:24])
+
+        module.bpy.ops.render.render = write_partial
+        stats = {"bbox_min": [0.0, 0.0, 0.0], "bbox_max": [1.0, 1.0, 1.0], "warnings": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            rendered = module.render_views(tmp, 64, 2, stats)
+            leftovers = [name for name in os.listdir(tmp) if name.endswith(".png")]
+        self.assertEqual(rendered, [])
+        self.assertEqual(leftovers, [])
+        self.assertTrue(any("damaged or truncated" in note for note in stats["warnings"]))
 
 
 class AnalyzeSceneTests(unittest.TestCase):
