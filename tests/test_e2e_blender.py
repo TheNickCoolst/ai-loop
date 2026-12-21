@@ -209,23 +209,38 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length))
-        self.server.requests.append({"path": self.path, "body": body, "headers": dict(self.headers)})
         if "vision" in self.path:
             queue = self.server.vision_replies
         else:
             queue = self.server.text_replies
         if not queue:
-            reply = "{}"
+            item = "{}"
         elif len(queue) == 1:
-            reply = queue[0]
+            item = queue[0]
         else:
-            reply = queue.pop(0)
-        data = json.dumps({"choices": [{"message": {"content": reply}}]}).encode("utf-8")
-        self.send_response(200)
+            item = queue.pop(0)
+        status = 200
+        raw = None
+        if isinstance(item, dict):
+            status = int(item.get("status", 200))
+            if "raw_body" in item:
+                raw = item["raw_body"]
+                if isinstance(raw, str):
+                    raw = raw.encode("utf-8")
+            elif "reply" in item:
+                item = item["reply"]
+            else:
+                item = "{}"
+        if raw is None:
+            raw = json.dumps({"choices": [{"message": {"content": item}}]}).encode("utf-8")
+        self.server.requests.append({
+            "path": self.path, "body": body, "headers": dict(self.headers), "status": status,
+        })
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(raw)
 
     def log_message(self, *args):
         pass
@@ -613,6 +628,68 @@ class RealBlenderTextToModelTests(unittest.TestCase):
             self.assertIn("Current build script:", prompt)
             self.assertIn("import bmesh", prompt)
             self.assertIn("non-manifold", prompt)
+
+    def test_loop_llm_retries_5xx_empty_answer_and_broken_json_with_real_blender(self):
+        self.server.text_replies = [
+            {"status": 503, "raw_body": '{"error": "busy"}'},
+            {"reply": ""},
+            {"status": 200, "raw_body": "not valid json"},
+            "Here is the fixed script:\n```python\n" + FIXED_SCRIPT + "```\n",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            start_script = os.path.join(tmp, "open_box.py")
+            with open(start_script, "w", encoding="utf-8") as handle:
+                handle.write(OPEN_BROKEN_SCRIPT)
+            out_dir = os.path.join(tmp, "retry-loop-out")
+            env = dict(
+                os.environ,
+                BLENDER_BIN=BLENDER,
+                BLENDER_AI_VISION_MODEL="",
+                BLENDER_AI_VISION_URL="",
+                BLENDER_AI_VISION_KEY="",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "loop.py"), start_script,
+                    "--out", out_dir, "--fixer", "llm",
+                    "--llm-url", self.llm_url, "--llm-model", "fake-text",
+                    "--llm-key", "retry-key", "--max-rounds", "3",
+                    "--res", "64", "--samples", "2", "--timeout", "180", "--json",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=360, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            json.dumps(summary, allow_nan=False)
+            self.assertEqual(summary["stage"], "loop")
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["fixer"], "llm")
+            self.assertEqual(summary["rounds"], 2)
+            self.assertEqual(summary["failed"], [])
+
+            requests = self._text_requests()
+            self.assertEqual(len(requests), 4)
+            self.assertEqual([item["status"] for item in requests], [503, 200, 200, 200])
+            for request in requests:
+                json.dumps(request["body"], allow_nan=False)
+                self.assertEqual(request["headers"].get("Authorization"), "Bearer retry-key")
+                self.assertEqual(request["body"]["model"], "fake-text")
+                self.assertIn("non-manifold", request["body"]["messages"][1]["content"])
+            self.assertEqual(self._vision_requests(), [])
+
+            with open(os.path.join(out_dir, "round_1", "report.json"), encoding="utf-8") as handle:
+                first = json.load(handle)
+            self.assertFalse(first["checks"]["watertight"])
+            with open(os.path.join(out_dir, "round_2", "report.json"), encoding="utf-8") as handle:
+                second = json.load(handle)
+            self.assertTrue(all(second["checks"].values()), second["checks"])
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertEqual(len(history["rounds"]), 2)
+            self.assertIn("LLM (fake-text) rewrote the script", history["rounds"][0]["fix"])
+            with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), FIXED_SCRIPT)
 
     def test_from_text_json_with_judge_and_judge_cli_with_real_blender(self):
         self.server.text_replies = [

@@ -102,8 +102,12 @@ def preflight_script(script, out_dir, res=128, samples=4, timeout=300, blender=N
     return _json_safe(summary)
 
 
+def _script_stem(script):
+    return os.path.splitext(os.path.basename(script))[0]
+
+
 def _run_script(script, out_root, kwargs):
-    stem = os.path.splitext(os.path.basename(script))[0]
+    stem = _script_stem(script)
     try:
         return preflight_script(script, os.path.join(out_root, stem), **kwargs)
     except Exception as exc:  # one broken check must not stop the whole batch
@@ -136,9 +140,19 @@ def batch(scripts, out_root, jobs=1, **kwargs):
     if workers == 1 or len(scripts) <= 1:
         results = [_run_script(script, out_root, kwargs) for script in scripts]
     else:
+        groups = {}
+        for index, script in enumerate(scripts):
+            groups.setdefault(_script_stem(script), []).append((index, script))
+
+        def run_group(items):
+            return [(index, _run_script(script, out_root, kwargs)) for index, script in items]
+
+        results = [None] * len(scripts)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_run_script, script, out_root, kwargs) for script in scripts]
-            results = [future.result() for future in futures]
+            futures = [pool.submit(run_group, items) for items in groups.values()]
+            for future in futures:
+                for index, result in future.result():
+                    results[index] = result
     passed = sum(1 for item in results if item.get("ok"))
     return {
         "stage": "batch_preflight",
