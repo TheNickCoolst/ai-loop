@@ -32,6 +32,29 @@ MARK_BEGIN = "===BLENDER_AI_REPORT_BEGIN==="
 MARK_END = "===BLENDER_AI_REPORT_END==="
 
 
+def _finite_or_none(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite_number(value, default=0.0):
+    number = _finite_or_none(value)
+    return default if number is None else number
+
+
+def _json_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def analyze_scene():
     """Mesh checks over all visible mesh objects, modifiers included."""
     scene = bpy.context.scene
@@ -46,6 +69,7 @@ def analyze_scene():
     bb_max = Vector((-1e18, -1e18, -1e18))
     names = []
     seen_co = False
+    non_finite_vertices = 0
     shells = []
 
     for obj in objs:
@@ -63,7 +87,10 @@ def analyze_scene():
             non_manifold_edges += sum(1 for e in bm.edges if not e.is_manifold)
             boundary_edges += sum(1 for e in bm.edges if e.is_boundary)
             loose_verts += sum(1 for v in bm.verts if not v.link_edges)
-            degenerate_faces += sum(1 for f in bm.faces if f.calc_area() < 1e-10)
+            for face in bm.faces:
+                area = _finite_or_none(face.calc_area())
+                if area is None or area < 1e-10:
+                    degenerate_faces += 1
 
             # Count separate shells (connected components of vertices) and
             # record the world-space bounding box of each shell.
@@ -74,23 +101,28 @@ def analyze_scene():
                 stack = [v]
                 visited.add(v.index)
                 part_size = 0
-                part_min = [1e18, 1e18, 1e18]
-                part_max = [-1e18, -1e18, -1e18]
+                part_min = [None, None, None]
+                part_max = [None, None, None]
                 while stack:
                     cur = stack.pop()
                     part_size += 1
                     w = mw @ cur.co
-                    for axis in range(3):
-                        if w[axis] < part_min[axis]:
-                            part_min[axis] = w[axis]
-                        if w[axis] > part_max[axis]:
-                            part_max[axis] = w[axis]
+                    coords = [_finite_or_none(w[axis]) for axis in range(3)]
+                    if all(value is not None for value in coords):
+                        for axis, value in enumerate(coords):
+                            if part_min[axis] is None or value < part_min[axis]:
+                                part_min[axis] = value
+                            if part_max[axis] is None or value > part_max[axis]:
+                                part_max[axis] = value
                     for e in cur.link_edges:
                         other = e.other_vert(cur)
                         if other.index not in visited:
                             visited.add(other.index)
                             stack.append(other)
                 if part_size > 0:
+                    if part_min[0] is None:
+                        part_min = [0.0, 0.0, 0.0]
+                        part_max = [0.0, 0.0, 0.0]
                     shells.append({
                         "name": f"{obj.name}.{loose_parts}",
                         "bbox_min": part_min,
@@ -100,8 +132,12 @@ def analyze_scene():
 
             for v in bm.verts:
                 w = mw @ v.co
-                bb_min.x = min(bb_min.x, w.x); bb_min.y = min(bb_min.y, w.y); bb_min.z = min(bb_min.z, w.z)
-                bb_max.x = max(bb_max.x, w.x); bb_max.y = max(bb_max.y, w.y); bb_max.z = max(bb_max.z, w.z)
+                coords = [_finite_or_none(w[axis]) for axis in range(3)]
+                if any(value is None for value in coords):
+                    non_finite_vertices += 1
+                    continue
+                bb_min.x = min(bb_min.x, coords[0]); bb_min.y = min(bb_min.y, coords[1]); bb_min.z = min(bb_min.z, coords[2])
+                bb_max.x = max(bb_max.x, coords[0]); bb_max.y = max(bb_max.y, coords[1]); bb_max.z = max(bb_max.z, coords[2])
                 seen_co = True
             bm.free()
         finally:
@@ -118,8 +154,11 @@ def analyze_scene():
         size = bb_max - bb_min
     else:
         bb_min = bb_max = size = Vector((0.0, 0.0, 0.0))
+    size_values = [_finite_number(size[axis], 0.0) for axis in range(3)]
+    bb_min_values = [_finite_number(bb_min[axis], 0.0) for axis in range(3)]
+    bb_max_values = [_finite_number(bb_max[axis], 0.0) for axis in range(3)]
 
-    layout = geometry_diag.diagnose(bb_min, bb_max, shells)
+    layout = geometry_diag.diagnose(Vector(bb_min_values), Vector(bb_max_values), shells)
 
     warnings = []
     if not objs:
@@ -132,7 +171,9 @@ def analyze_scene():
         warnings.append(f"{loose_verts} loose vertices")
     if degenerate_faces > 0:
         warnings.append(f"{degenerate_faces} degenerate faces (zero area)")
-    max_dim = max(size.x, size.y, size.z) if objs else 0.0
+    if non_finite_vertices > 0:
+        warnings.append(f"{non_finite_vertices} vertices with non-finite coordinates were ignored")
+    max_dim = max(size_values) if objs else 0.0
     if objs and max_dim < 0.01:
         warnings.append("model is very small (< 0.01 m)")
     if max_dim > 100.0:
@@ -142,13 +183,14 @@ def analyze_scene():
     if objs:
         warnings += geometry_diag.layout_warnings(layout)
 
+    support = layout.get("support") if isinstance(layout.get("support"), dict) else {}
     checks = {
         "has_mesh": bool(objs),
         "watertight": bool(objs) and total_faces > 0 and non_manifold_edges == 0,
         "no_loose_vertices": loose_verts == 0,
-        "on_ground": bool(objs) and layout["on_ground"],
-        "upright": bool(objs) and not layout["support"]["inverted_support"],
-        "connected": bool(objs) and not layout["floating_parts"],
+        "on_ground": bool(objs) and bool(layout.get("on_ground")),
+        "upright": bool(objs) and not bool(support.get("inverted_support")),
+        "connected": bool(objs) and not layout.get("floating_parts"),
     }
     return {
         "objects": names,
@@ -161,9 +203,9 @@ def analyze_scene():
         "boundary_edges": boundary_edges,
         "loose_vertices": loose_verts,
         "degenerate_faces": degenerate_faces,
-        "bbox_min": [round(x, 4) for x in bb_min],
-        "bbox_max": [round(x, 4) for x in bb_max],
-        "dimensions": [round(x, 4) for x in size],
+        "bbox_min": [round(value, 4) for value in bb_min_values],
+        "bbox_max": [round(value, 4) for value in bb_max_values],
+        "dimensions": [round(value, 4) for value in size_values],
         "layout": layout,
         "checks": checks,
         "warnings": warnings,
@@ -221,8 +263,29 @@ def _add_sun(name, energy, rot_deg):
     bpy.context.scene.collection.objects.link(obj)
 
 
+def _normalized_positive_int(value, default):
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if number > 0 else default
+
+
+def _bbox_point(stats, key):
+    raw = stats.get(key) if isinstance(stats, dict) else None
+    if isinstance(raw, (list, tuple)):
+        values = list(raw[:3]) + [0.0] * (3 - min(len(raw), 3))
+    else:
+        values = [0.0, 0.0, 0.0]
+    return Vector([_finite_number(value, 0.0) for value in values[:3]])
+
+
 def render_views(out_dir, resolution, samples, stats):
     scene = bpy.context.scene
+    if not isinstance(stats, dict):
+        stats = {}
+    resolution = _normalized_positive_int(resolution, 512)
+    samples = _normalized_positive_int(samples, 16)
     os.makedirs(out_dir, exist_ok=True)
 
     notes = []
@@ -232,8 +295,11 @@ def render_views(out_dir, resolution, samples, stats):
     _add_sun("HarnessKey", 3.0, (50.0, 0.0, 35.0))
     _add_sun("HarnessFill", 1.0, (60.0, 0.0, -140.0))
 
-    center = (Vector(stats["bbox_min"]) + Vector(stats["bbox_max"])) * 0.5
-    radius = max((Vector(stats["bbox_max"]) - Vector(stats["bbox_min"])).length * 0.5, 0.05)
+    minimum = _bbox_point(stats, "bbox_min")
+    maximum = _bbox_point(stats, "bbox_max")
+    center = (minimum + maximum) * 0.5
+    radius = _finite_number((maximum - minimum).length * 0.5, 0.0)
+    radius = max(radius, 0.05)
 
     cam_data = bpy.data.cameras.new("HarnessCam")
     cam_data.lens = 50.0
@@ -242,8 +308,21 @@ def render_views(out_dir, resolution, samples, stats):
     scene.collection.objects.link(cam)
     scene.camera = cam
 
-    fov = 2.0 * math.atan(cam_data.sensor_width / (2.0 * cam_data.lens))
-    dist = radius / math.sin(fov * 0.5) * 1.12
+    lens = _finite_number(getattr(cam_data, "lens", 50.0), 50.0)
+    sensor = _finite_number(getattr(cam_data, "sensor_width", 36.0), 36.0)
+    if lens <= 0:
+        lens = 50.0
+    if sensor <= 0:
+        sensor = 36.0
+    cam_data.lens = lens
+    cam_data.sensor_width = sensor
+    fov = 2.0 * math.atan(sensor / (2.0 * lens))
+    half_sin = math.sin(fov * 0.5)
+    if not math.isfinite(half_sin) or half_sin <= 1e-6:
+        half_sin = 0.5
+    dist = _finite_number(radius / half_sin * 1.12, radius * 2.0)
+    if dist <= 0:
+        dist = max(radius * 2.0, 1.0)
     cam_data.clip_start = max(0.01, dist * 0.01)
     cam_data.clip_end = dist * 20.0 + 100.0
 
@@ -286,20 +365,37 @@ def render_views(out_dir, resolution, samples, stats):
     return rendered
 
 
+def _parse_positive_int(raw, name):
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise SystemExit(f"{name} must be a positive integer, got {raw!r}") from None
+    if value <= 0:
+        raise SystemExit(f"{name} must be greater than 0, got {value}.")
+    return value
+
+
 def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     if len(argv) < 2:
         raise SystemExit("usage: blender --background --python blender_harness.py -- BUILD_SCRIPT OUT_DIR [RES] [SAMPLES]")
     build_script = os.path.abspath(argv[0])
     out_dir = os.path.abspath(argv[1])
-    resolution = int(argv[2]) if len(argv) > 2 else 512
-    samples = int(argv[3]) if len(argv) > 3 else 16
+    if not os.path.isfile(build_script):
+        raise SystemExit(f"build script not found: {build_script}")
+    if os.path.exists(out_dir) and not os.path.isdir(out_dir):
+        raise SystemExit(f"output folder is not a directory: {out_dir}")
+    resolution = _parse_positive_int(argv[2], "resolution") if len(argv) > 2 else 512
+    samples = _parse_positive_int(argv[3], "samples") if len(argv) > 3 else 16
     return build_script, out_dir, resolution, samples
 
 
 def main():
     build_script, out_dir, resolution, samples = parse_args()
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit(f"cannot create output folder {out_dir}: {exc}") from exc
     report = {
         "ok": False,
         "error": None,
@@ -333,12 +429,13 @@ def main():
         report["error_stage"] = stage
         report["error_type"] = type(exc).__name__
 
-    report["seconds"] = round(time.time() - start, 2)
+    report["seconds"] = round(max(0.0, time.time() - start), 2)
+    report = _json_safe(report)
     report_path = os.path.join(out_dir, "report.json")
     with open(report_path, "w", encoding="utf-8") as handle:
-        json.dump(report, handle, indent=2)
+        json.dump(report, handle, indent=2, allow_nan=False)
     print(MARK_BEGIN, flush=True)
-    print(json.dumps(report), flush=True)
+    print(json.dumps(report, allow_nan=False), flush=True)
     print(MARK_END, flush=True)
 
 

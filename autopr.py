@@ -36,6 +36,7 @@ Exit code 1: the pipeline stopped before a green PR or the merge failed.
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -47,14 +48,29 @@ FAIL_BUCKETS = ("fail", "cancel")
 OK_BUCKETS = ("pass", "skipping")
 
 
+def _json_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _print_json_summary(summary):
+    print(json.dumps(_json_safe(summary), indent=2, allow_nan=False), flush=True)
+
+
 def run(cmd, cwd, check=True):
+    command = " ".join(str(part) for part in cmd)
     try:
         proc = subprocess.run(cmd, cwd=cwd, text=True, errors="replace", capture_output=True)
-    except OSError as exc:
-        raise RuntimeError(f"could not start command: {' '.join(cmd)}: {exc}") from exc
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise RuntimeError(f"could not start command: {command}: {exc}") from exc
     if check and proc.returncode != 0:
         tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
-        raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{tail}")
+        raise RuntimeError(f"command failed ({proc.returncode}): {command}\n{tail}")
     return proc
 
 
@@ -63,12 +79,13 @@ def gh(args, cwd, check=True):
 
 
 def slugify(text):
+    text = str(text or "")
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     return slug[:40].strip("-") or "change"
 
 
 def pr_number_from_url(url):
-    match = re.search(r"/pull/(\d+)", url or "")
+    match = re.search(r"/pull/(\d+)", str(url or ""))
     return int(match.group(1)) if match else None
 
 
@@ -115,8 +132,19 @@ def discard_branch(repo, branch, base):
         pass
 
 
+class _CliError(Exception):
+    pass
+
+
+class _AutoprParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise _CliError(message)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    raw_argv = list(sys.argv[1:])
+    json_mode = "--json" in raw_argv
+    parser = _AutoprParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", default=".", help="path to a git clone with a GitHub remote (default: .)")
     parser.add_argument("--title", required=True, help="commit subject and PR title")
     parser.add_argument("--body", default="", help="PR body")
@@ -134,15 +162,38 @@ def main():
     parser.add_argument("--allow-no-checks", action="store_true", help="merge even when no checks are reported")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     parser.add_argument("--json", action="store_true", help="print a JSON summary at the end")
-    args = parser.parse_args()
-    if args.timeout <= 0:
-        parser.error("--timeout must be greater than 0")
-    if args.poll < 0:
-        parser.error("--poll must be 0 or greater")
-    if args.no_checks_wait < 0:
-        parser.error("--no-checks-wait must be 0 or greater")
-    if not args.title.strip():
-        parser.error("--title must not be empty")
+    try:
+        args = parser.parse_args()
+        if args.timeout <= 0:
+            raise _CliError("--timeout must be greater than 0")
+        if args.poll < 0:
+            raise _CliError("--poll must be 0 or greater")
+        if args.no_checks_wait < 0:
+            raise _CliError("--no-checks-wait must be 0 or greater")
+        if not args.title.strip():
+            raise _CliError("--title must not be empty")
+        if not args.skip_local_test and not args.test.strip():
+            raise _CliError("--test must not be empty")
+        if not args.base.strip():
+            raise _CliError("--base must not be empty")
+        if args.branch and not args.branch.strip():
+            raise _CliError("--branch must not be empty")
+        if not args.repo.strip():
+            raise _CliError("--repo must not be empty")
+    except _CliError as exc:
+        message = str(exc)
+        repo_hint = os.path.abspath(".")
+        if "args" in locals() and isinstance(args.repo, str) and args.repo.strip():
+            repo_hint = os.path.abspath(args.repo)
+        summary = {"repo": repo_hint, "step": "init", "ok": False, "pr_url": None,
+                   "pr_number": None, "merged": False, "checks": [], "message": message}
+        if json_mode:
+            print("FAIL: " + message, file=sys.stderr, flush=True)
+            _print_json_summary(summary)
+            return 1
+        parser.print_usage(sys.stderr)
+        print(f"{parser.prog}: error: {message}", file=sys.stderr)
+        raise SystemExit(2)
 
     repo = os.path.abspath(args.repo)
     summary = {"repo": repo, "step": "init", "ok": False, "pr_url": None, "pr_number": None,
@@ -158,7 +209,7 @@ def main():
         line = ("OK: " if code == 0 else "FAIL: ") + message
         if args.json:
             print(line, file=sys.stderr, flush=True)
-            print(json.dumps(summary, indent=2), flush=True)
+            _print_json_summary(summary)
         else:
             print(line, flush=True)
         return code
@@ -206,7 +257,7 @@ def main():
                 tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
                 discard_branch(repo, branch, args.base)
                 return finish(1, "local test", f"local tests failed, nothing was pushed:\n{tail}")
-        except OSError as exc:
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
             discard_branch(repo, branch, args.base)
             return finish(1, "local test", f"could not run the test command: {exc}")
     progress(f"Local tests passed: {args.test}")

@@ -90,6 +90,17 @@ class FindScriptsTests(unittest.TestCase):
         self.assertEqual(batch.find_scripts([]), [])
         self.assertEqual(batch.find_scripts(None), [])
 
+    def test_invalid_glob_patterns_are_skipped_without_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real.py")
+            with open(real, "w", encoding="utf-8") as handle:
+                handle.write(SCRIPT)
+            found = batch.find_scripts([
+                "", "   ", "\x00*.py", None, 123, ["not", "str"],
+                os.path.join(tmp, "*.py"),
+            ])
+        self.assertEqual([os.path.basename(path) for path in found], ["real.py"])
+
     def test_relative_pattern_falls_back_to_script_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             example = os.path.join(tmp, "only_in_tmp_one.py")
@@ -182,6 +193,41 @@ class PreflightScriptTests(unittest.TestCase):
         self.assertEqual(result["failed"], ["connected"])
         self.assertEqual(result["script"], "x.py")
         self.assertEqual(result["warnings"], ["floating_part: Top"])
+
+    def test_non_finite_json_output_is_rejected_as_no_json(self):
+        for raw in ('{"ok": true, "z_min": NaN}', '{"ok": true, "z_min": 1e999}'):
+            with self.subTest(raw=raw), \
+                    mock.patch.object(batch.subprocess, "run",
+                                      return_value=mock.Mock(stdout=raw, stderr="", returncode=0)):
+                result = batch.preflight_script("x.py", "/tmp/x")
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["failed"], ["no_json"])
+            self.assertTrue(result["error"])
+            json.dumps(result, allow_nan=False)
+
+    def test_non_finite_json_output_has_clear_error(self):
+        with mock.patch.object(batch.subprocess, "run",
+                               return_value=mock.Mock(stdout='{"ok": true, "z_min": NaN}', stderr="", returncode=0)):
+            result = batch.preflight_script("x.py", "/tmp/x")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failed"], ["no_json"])
+        json.dumps(result, allow_nan=False)
+
+    def test_invalid_utf8_bytes_output_becomes_no_json(self):
+        broken = b'{"ok": true, "x": "\xff\xfe"}'
+        with mock.patch.object(batch.subprocess, "run",
+                               return_value=mock.Mock(stdout=broken, stderr=b"bad \xff", returncode=1)):
+            result = batch.preflight_script("x.py", "/tmp/x")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failed"], ["no_json"])
+        self.assertIn("invalid UTF-8", result["error"])
+
+    def test_subprocess_value_error_is_reported_as_error(self):
+        with mock.patch.object(batch.subprocess, "run", side_effect=ValueError("embedded null byte")):
+            result = batch.preflight_script("x.py", "/tmp/x")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failed"], ["error"])
+        self.assertIn("could not start run.py", result["error"])
 
     def test_missing_interpreter_is_reported_as_error(self):
         with mock.patch.object(batch.subprocess, "run",
@@ -329,6 +375,15 @@ class BatchTests(unittest.TestCase):
             self.assertIn("pre-flight crashed: RuntimeError: kaboom", item["error"])
         self.assertEqual([item["script"] for item in summary["scripts"]], scripts)
 
+    def test_invalid_jobs_falls_back_to_one_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = [os.path.join(tmp, "a.py"), os.path.join(tmp, "b.py")]
+            with mock.patch.object(batch.subprocess, "run",
+                                   return_value=mock.Mock(stdout=_summary(True), stderr="", returncode=0)):
+                summary = batch.batch(scripts, os.path.join(tmp, "out"), jobs="bad")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["jobs"], 1)
+
     def test_batch_with_empty_script_list_is_not_ok(self):
         summary = batch.batch([], "/tmp/out")
         self.assertFalse(summary["ok"])
@@ -469,6 +524,34 @@ class MainTests(unittest.TestCase):
              mock.patch("sys.stdout", new_callable=io.StringIO):
             batch.main(["a.py"])
         self.assertIsNone(captured["kwargs"]["blender"])
+
+    def test_json_flag_invalid_values_return_clean_json_error(self):
+        cases = [
+            (["--jobs", "0", "--json"], "--jobs"),
+            (["--jobs", "-2", "--json"], "--jobs"),
+            (["--res", "0", "--json"], "--res"),
+            (["--samples", "-1", "--json"], "--samples"),
+            (["--timeout", "0", "--json"], "--timeout"),
+            (["--jobs", "abc", "--json"], "invalid int value"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                with mock.patch.object(batch, "find_scripts", side_effect=AssertionError("must not glob")), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                        mock.patch("sys.stderr", new_callable=io.StringIO):
+                    code = batch.main(argv)
+                self.assertEqual(code, 1)
+                payload = json.loads(out.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertIn(expected, payload["error"])
+
+    def test_non_json_invalid_int_arg_exits_with_code_two(self):
+        with mock.patch.object(batch, "find_scripts", side_effect=AssertionError("must not glob")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as ctx:
+                batch.main(["*.py", "--jobs", "abc"])
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_default_pattern_uses_example_glob(self):
         captured = {}

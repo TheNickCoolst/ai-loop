@@ -42,6 +42,12 @@ class FakeVector:
     def length(self):
         return math.sqrt(self.x ** 2 + self.y ** 2 + self.z ** 2)
 
+    def __getitem__(self, index):
+        return (self.x, self.y, self.z)[index]
+
+    def __iter__(self):
+        return iter((self.x, self.y, self.z))
+
     def to_track_quat(self, *args):
         return types.SimpleNamespace(to_euler=lambda: (0.0, 0.0, 0.0))
 
@@ -158,6 +164,63 @@ class FakeBpy:
             handle.write(b"fake png")
 
 
+class FakeMatrix:
+    def __matmul__(self, vector):
+        return FakeVector((vector.x, vector.y, vector.z))
+
+
+class FakeBMVert:
+    def __init__(self, index, co):
+        self.index = index
+        self.co = co
+        self.link_edges = []
+
+
+class FakeFace:
+    def __init__(self, area):
+        self.verts = [1, 2, 3]
+        self._area = area
+
+    def calc_area(self):
+        return self._area
+
+
+class FakeBM:
+    def __init__(self):
+        self.verts = []
+        self.edges = []
+        self.faces = []
+
+    def from_mesh(self, mesh):
+        self.verts = list(mesh._verts)
+        self.edges = list(mesh._edges)
+        self.faces = list(mesh._faces)
+
+    def free(self):
+        return None
+
+
+class FakeMeshObject:
+    def __init__(self, name, coords, face_areas=()):
+        self.name = name
+        self.type = "MESH"
+        self.material_slots = []
+        self.data = types.SimpleNamespace(materials=[])
+        self.matrix_world = FakeMatrix()
+        self._verts = [FakeBMVert(index, FakeVector(co)) for index, co in enumerate(coords)]
+        self._edges = []
+        self._faces = [FakeFace(area) for area in face_areas]
+
+    def evaluated_get(self, depsgraph):
+        return self
+
+    def to_mesh(self):
+        return types.SimpleNamespace(_verts=self._verts, _edges=self._edges, _faces=self._faces)
+
+    def to_mesh_clear(self):
+        return None
+
+
 def _load_harness(fake_bpy):
     bpy_mod = types.ModuleType("bpy")
     bpy_mod.context = fake_bpy.context
@@ -259,6 +322,103 @@ class RenderViewsTests(unittest.TestCase):
             rendered = module.render_views(tmp, 64, 2, stats)
         self.assertEqual(len(rendered), 4)
         self.assertTrue(any("no supported render engine found" in note for note in stats["warnings"]))
+
+    def test_render_views_handles_non_finite_bbox_and_bad_resolution(self):
+        scene = Scene(allowed_engines=("BLENDER_EEVEE",))
+        module = _load_harness(FakeBpy(scene))
+        stats = {
+            "bbox_min": [float("nan"), 0.0, 0.0],
+            "bbox_max": [float("inf"), 1.0, 1.0],
+            "warnings": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rendered = module.render_views(tmp, 0, -4, stats)
+        self.assertEqual(len(rendered), 4)
+        self.assertEqual(scene.render.resolution_x, 512)
+        self.assertTrue(math.isfinite(scene.camera.data.clip_start))
+        self.assertTrue(math.isfinite(scene.camera.data.clip_end))
+
+
+class AnalyzeSceneTests(unittest.TestCase):
+    def _module(self, objects):
+        scene = Scene()
+        scene.objects = objects
+        fake_bpy = FakeBpy(scene)
+        fake_bpy.context.evaluated_depsgraph_get = lambda: None
+        module = _load_harness(fake_bpy)
+        module.bmesh = types.SimpleNamespace(new=FakeBM)
+        return module
+
+    def test_non_finite_vertices_are_ignored_and_report_stays_strict_json(self):
+        obj = FakeMeshObject("Chaos", [
+            (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0),
+            (float("nan"), 0.0, 0.0), (float("inf"), 0.0, 0.0),
+        ], face_areas=[0.5, float("nan")])
+        module = self._module([obj])
+        report = module.analyze_scene()
+        json.dumps(report, allow_nan=False)
+        self.assertEqual(report["objects"], ["Chaos"])
+        self.assertTrue(any("non-finite" in warning for warning in report["warnings"]))
+        self.assertEqual(report["degenerate_faces"], 1)
+        self.assertTrue(all(math.isfinite(value) for value in report["dimensions"]))
+        self.assertTrue(all(math.isfinite(value) for value in report["bbox_min"]))
+        self.assertTrue(all(math.isfinite(value) for value in report["bbox_max"]))
+
+    def test_all_non_finite_vertices_still_return_finite_bounds(self):
+        obj = FakeMeshObject("Emptyish", [
+            (float("nan"), float("nan"), float("nan")),
+            (float("inf"), float("-inf"), float("nan")),
+        ], face_areas=[0.0])
+        module = self._module([obj])
+        report = module.analyze_scene()
+        json.dumps(report, allow_nan=False)
+        self.assertEqual(report["bbox_min"], [0.0, 0.0, 0.0])
+        self.assertEqual(report["bbox_max"], [0.0, 0.0, 0.0])
+        self.assertEqual(report["dimensions"], [0.0, 0.0, 0.0])
+
+
+class ParseArgsTests(unittest.TestCase):
+    def _parse(self, argv):
+        module = _load_harness(FakeBpy(Scene()))
+        with mock.patch.object(sys, "argv", ["blender", "--python", "blender_harness.py", "--", *argv]):
+            return module.parse_args()
+
+    def test_valid_args_and_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "build.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("x = 1\n")
+            out = os.path.join(tmp, "out")
+            script_path, out_path, resolution, samples = self._parse([script, out, "64", "2"])
+            self.assertEqual(script_path, os.path.abspath(script))
+            self.assertEqual(out_path, os.path.abspath(out))
+            self.assertEqual((resolution, samples), (64, 2))
+            defaults = self._parse([script, out])
+            self.assertEqual(defaults[2:], (512, 16))
+
+    def test_missing_or_invalid_args_exit_with_clear_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "build.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("x = 1\n")
+            out = os.path.join(tmp, "out")
+            file_out = os.path.join(tmp, "file-out")
+            with open(file_out, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            cases = [
+                ([], "usage"),
+                ([os.path.join(tmp, "missing.py"), out], "build script not found"),
+                ([script, file_out], "not a directory"),
+                ([script, out, "0"], "resolution"),
+                ([script, out, "abc"], "resolution"),
+                ([script, out, "64", "0"], "samples"),
+                ([script, out, "64", "bad"], "samples"),
+            ]
+            for argv, expected in cases:
+                with self.subTest(argv=argv):
+                    with self.assertRaises(SystemExit) as ctx:
+                        self._parse(argv)
+                    self.assertIn(expected, str(ctx.exception))
 
 
 class MainStageTests(unittest.TestCase):
