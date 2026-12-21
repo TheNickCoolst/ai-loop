@@ -1,10 +1,12 @@
 """Error-branch tests: non-UTF-8 process output, HTTP failures in loop.py,
 broken render paths in judge.py, and autopr.py error exits."""
 
+import http.client
 import importlib.util
 import io
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -34,6 +36,8 @@ loop = _load("ai_errors_loop", "loop.py")
 judge = _load("ai_errors_judge", "judge.py")
 run = _load("ai_errors_run", "run.py")
 batch = _load("ai_errors_batch", "batch_preflight.py")
+llm_client = _load("ai_errors_llm_client", "llm_client.py")
+repair_prompts = _load("ai_errors_repair_prompts", "repair_prompts.py")
 
 SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
 
@@ -353,6 +357,287 @@ class JudgeRenderEdgeTests(unittest.TestCase):
 
         verdict = self._call_with_render(lambda request, timeout=0: _Resp())
         self.assertEqual(verdict, {"error": "judge reply has no text"})
+
+
+class JudgeRenderProtocolTests(unittest.TestCase):
+    def _call(self, fake_urlopen, description="a mug", render_paths=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            render = os.path.join(tmp, "front.png")
+            with open(render, "wb") as handle:
+                handle.write(b"png")
+            paths = [render] if render_paths is None else render_paths(render)
+            with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen):
+                return judge.judge_renders(description, paths, "http://x/v1", "vision")
+
+    def test_http_protocol_exception_returns_error_dict(self):
+        def fake_urlopen(request, timeout=0):
+            raise http.client.BadStatusLine("broken status line")
+
+        verdict = self._call(fake_urlopen)
+        self.assertIn("judge endpoint failed", verdict["error"])
+
+    def test_unicode_error_while_decoding_reply_returns_error_dict(self):
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return b'{"choices": [{"message": {"content": "\xff"}}]}'
+
+        verdict = self._call(lambda request, timeout=0: _Resp())
+        self.assertIn("error", verdict)
+
+    def test_generator_render_paths_and_non_string_description_work(self):
+        captured = {}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                reply = '{"matches": true, "score": 7, "problems": [], "fix": ""}'
+                return json.dumps({"choices": [{"message": {"content": reply}}]}).encode("utf-8")
+
+        def fake_urlopen(request, timeout=0):
+            captured["payload"] = json.loads(request.data.decode("utf-8"))
+            return _Resp()
+
+        verdict = self._call(
+            fake_urlopen, description=None, render_paths=lambda path: (p for p in [path]),
+        )
+        self.assertIsNone(verdict["error"])
+        self.assertTrue(verdict["matches"])
+        self.assertEqual(verdict["model"], "vision")
+        text = captured["payload"]["messages"][1]["content"][0]["text"]
+        self.assertIn("Description of the 3D model", text)
+
+    def test_non_finite_layout_facts_are_omitted(self):
+        prompt = judge.layout_facts_prompt({
+            "z_min": float("nan"), "z_max": float("inf"), "on_ground": True,
+            "upright": True, "connected": True, "floating_parts": [], "overlaps": [],
+        })
+        self.assertNotIn("lowest point z_min", prompt)
+        self.assertIsNone(re.search(r"(?i)\b(nan|inf)\b", prompt))
+
+
+class PromptEdgeCaseTests(unittest.TestCase):
+    def test_format_layout_prompt_handles_non_dict_and_empty(self):
+        for value in (None, [], ["x"], "layout", 7):
+            with self.subTest(value=value):
+                self.assertEqual(repair_prompts.format_layout_prompt(value), "")
+
+    def test_format_layout_prompt_sanitizes_non_finite_and_malformed_values(self):
+        layout = {
+            "z_min": float("nan"), "z_max": float("inf"), "height": float("nan"),
+            "ground_tolerance": float("inf"), "below_ground": True,
+            "support": {
+                "evaluated": True, "inverted_support": True,
+                "band_fraction": float("nan"), "bottom_area": float("inf"),
+                "bottom_parts": None, "top_area": "bad", "top_parts": float("nan"),
+            },
+            "floating_parts": [
+                None, "bad",
+                {"name": "Leg3", "gap": float("inf"), "toward": None,
+                 "gap_vector": [float("nan"), float("inf"), "x"], "move": None},
+            ],
+            "connectivity": {"evaluated": True},
+            "overlaps": [
+                42,
+                {"a": "Top", "b": "Leg0", "volume": float("inf"), "ratio": float("nan")},
+            ],
+            "shells": [
+                "bad",
+                {"name": None, "bbox_min": [float("nan"), "x"], "bbox_max": None},
+            ],
+        }
+        text = repair_prompts.format_layout_prompt(layout)
+        self.assertIsInstance(text, str)
+        self.assertIn("World-space layout", text)
+        self.assertIn("UPSIDE DOWN", text)
+        self.assertIn("unknown", text)
+        self.assertIsNone(re.search(r"(?i)\b(nan|inf)\b", text))
+
+    def test_build_user_prompt_survives_malformed_inputs(self):
+        text = repair_prompts.build_user_prompt(None, None, None, None)
+        self.assertIsInstance(text, str)
+        self.assertIn("Current build script:", text)
+        self.assertIn("Checks that must pass: {}", text)
+
+        report = {
+            "judge": "not a dict",
+            "layout": ["not", "a", "dict"],
+            "checks": ["not", "a", "dict"],
+            "renders": "front.png",
+            "warnings": [float("nan")],
+            "dimensions": [float("inf"), 0, 1],
+        }
+        text = repair_prompts.build_user_prompt(123, report, 99, "not a history list")
+        self.assertIsInstance(text, str)
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        self.assertIn("Renders (for your information, not shown here): none", text)
+        self.assertIn("Current build script:", text)
+
+    def test_build_user_prompt_sanitizes_verdict_and_history(self):
+        report = {
+            "judge": {
+                "error": None, "score": float("nan"),
+                "problems": {"bad": "type"}, "fix": ["list", "fix"],
+            },
+            "layout": {"z_min": float("nan")},
+            "checks": {"watertight": False, "value": float("nan")},
+        }
+        text = repair_prompts.build_user_prompt("import bpy\n", report, "task", [None, {"x": 1}])
+        self.assertIn("It says the model does NOT match the task", text)
+        self.assertIn("Fix hint:", text)
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        self.assertIsNone(re.search(r"(?i)\b(nan|inf)\b", text))
+
+
+class LlmClientEdgeCaseTests(unittest.TestCase):
+    def _cfg(self):
+        return {"url": "http://x/v1", "model": "vision", "key": "secret"}
+
+    def test_empty_or_non_text_prompts_are_rejected_before_request(self):
+        cases = [
+            (None, "user"), (123, "user"), ("", "user"), ("   ", "user"),
+            ("sys", None), ("sys", 123), ("sys", ""), ("sys", "   "),
+        ]
+        for system_prompt, user_prompt in cases:
+            with self.subTest(system=system_prompt, user=user_prompt):
+                with mock.patch.object(llm_client.urllib.request, "urlopen",
+                                       side_effect=AssertionError("must not send")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(self._cfg(), system_prompt, user_prompt)
+                self.assertIn("prompt is empty or not text", str(ctx.exception))
+
+    def test_non_string_url_or_model_is_rejected_before_request(self):
+        for cfg in (
+            {"url": 123, "model": "m"},
+            {"url": "http://x", "model": None},
+            {"url": "   ", "model": "m"},
+            {"url": ["http://x"], "model": "m"},
+            {"url": "http://x", "model": 42},
+        ):
+            with self.subTest(cfg=cfg):
+                with mock.patch.object(llm_client.urllib.request, "urlopen",
+                                       side_effect=AssertionError("must not send")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(cfg, "sys", "user")
+                self.assertIn("LLM config needs a url and a model", str(ctx.exception))
+
+    def test_extract_code_handles_non_text_input(self):
+        self.assertIsNone(llm_client.extract_code(None))
+        self.assertIsNone(llm_client.extract_code(123))
+        self.assertEqual(
+            llm_client.extract_code("```python\nimport bpy\n```", exclude=123), "import bpy\n"
+        )
+        self.assertIsNone(llm_client.extract_code("", exclude=""))
+
+    def test_malformed_json_reply_is_not_retried(self):
+        calls = {"n": 0}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return b"not json"
+
+        def fake_urlopen(request, timeout=0):
+            calls["n"] += 1
+            return _Resp()
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(llm_client.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("not valid JSON", str(ctx.exception))
+
+    def test_malformed_json_shapes_raise_clear_runtime_error(self):
+        replies = [
+            json.dumps([]),
+            json.dumps({"choices": "bad"}),
+            json.dumps({"choices": [{"message": {"content": 42}}]}),
+            json.dumps({"choices": [{"message": {"content": None}}]}),
+        ]
+        for reply in replies:
+            with self.subTest(reply=reply):
+                class _Resp:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def read(self, *args):
+                        return reply.encode("utf-8")
+
+                with mock.patch.object(llm_client.urllib.request, "urlopen", return_value=_Resp()), \
+                        mock.patch.object(llm_client.time, "sleep"):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(self._cfg(), "sys", "user")
+                self.assertIn("could not read the LLM reply", str(ctx.exception))
+
+    def test_read_http_exception_is_retried_three_times(self):
+        calls = {"n": 0}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"partial")
+
+        def fake_urlopen(request, timeout=0):
+            calls["n"] += 1
+            return _Resp()
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(llm_client.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("LLM endpoint failed", str(ctx.exception))
+        self.assertIn("LLM endpoint failed", str(ctx.exception))
+
+    def test_read_timeout_is_retried_three_times(self):
+        calls = {"n": 0}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                raise TimeoutError("read timed out")
+
+        def fake_urlopen(request, timeout=0):
+            calls["n"] += 1
+            return _Resp()
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(llm_client.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("read timed out", str(ctx.exception))
 
 
 class SubprocessNonUtf8Tests(unittest.TestCase):

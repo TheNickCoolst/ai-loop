@@ -40,6 +40,23 @@ class HelpFlagConsistencyTests(unittest.TestCase):
         self.assertEqual(missing_in_help, [], "README documents flags that --help does not list")
         self.assertEqual(missing_in_readme, [], "--help lists flags that the README does not document")
 
+    def test_all_cli_scripts_support_json_flag(self):
+        for name in CLI_SCRIPTS:
+            with self.subTest(script=name):
+                proc = subprocess.run(
+                    [sys.executable, os.path.join(ROOT, name), "--help"],
+                    capture_output=True, text=True, errors="replace", timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, f"{name} --help failed: {proc.stderr}")
+                self.assertIn("--json", proc.stdout + proc.stderr)
+
+    def test_judge_docs_mention_strict_report_json_mode(self):
+        readme = _read("README.md")
+        self.assertIn("judge.py", readme)
+        self.assertIn("--report", readme)
+        self.assertIn("not valid UTF-8", readme)
+        self.assertIn("missing render files", readme)
+
     def test_external_flags_are_real_readme_examples(self):
         readme = _read("README.md")
         for flag in sorted(EXTERNAL_FLAGS):
