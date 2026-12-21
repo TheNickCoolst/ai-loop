@@ -129,7 +129,7 @@ python3 ai-loop/batch_preflight.py "my_models/*.py" --jobs 4 --json --out ai-loo
 
 Options for `batch_preflight.py`: `--out <dir>`, `--res 128`, `--samples 4`, `--timeout 300`, `--jobs N`, `--blender <path>`, `--json`. `--diagnose-only` is passed through to `run.py`.
 
-`batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. `--jobs N` checks up to N scripts at the same time (default 1) and keeps the input order in the summary. Each script writes to its own output folder `<out>/<stem>`; scripts with the same file name would use the same folder, so the batch runs them one after another and never starts two Blender processes on the same output folder. Invalid glob patterns, directory targets, null bytes and invalid UTF-8 or non-finite JSON output from `run.py` are skipped or become failed results without crashing the batch. The JSON summary has `stage`, `ok`, `count`, `passed`, `jobs`, `failed` (script, failed checks, error when present) and one full result object per script. A timeout, broken/non-UTF-8/non-finite JSON, missing interpreter (`OSError`/`ValueError`) or an unexpected worker exception becomes a failed result for that script and does not stop the batch. `--jobs`, `--res`, `--samples` and `--timeout` must be positive integers; with `--json`, invalid values return one clean JSON error with exit 1 instead of raw argparse text. Exit code 0 when every script passes, 1 when one fails or nothing matched. `run.py` finds Blender via `--blender`, `BLENDER_BIN`, `Blender.app` next to `ai-loop/`, `/Applications/Blender.app` or `blender` in `PATH`.
+`batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. `--jobs N` checks up to N scripts at the same time (default 1) and keeps the input order in the summary. Each script writes to its own output folder `<out>/<stem>`; scripts with the same file name would use the same folder, so the batch runs them one after another and never starts two Blender processes on the same output folder. Invalid glob patterns, directory targets, null bytes and invalid UTF-8 or non-finite JSON output from `run.py` are skipped or become failed results without crashing the batch. The JSON summary has `stage`, `ok`, `count`, `passed`, `jobs`, `failed` (script, failed checks, error when present), `scripts` (one full result object per script) and `error` (`null` when all passed, otherwise a short message). A timeout, broken/non-UTF-8/non-finite JSON, missing interpreter (`OSError`/`ValueError`) or an unexpected worker exception becomes a failed result for that script and does not stop the batch. `--jobs`, `--res`, `--samples` and `--timeout` must be positive integers; with `--json`, invalid values return one clean JSON error with exit 1 instead of raw argparse text. Exit code 0 when every script passes, 1 when one fails or nothing matched. `run.py` finds Blender via `--blender`, `BLENDER_BIN`, `Blender.app` next to `ai-loop/`, `/Applications/Blender.app` or `blender` in `PATH`.
 
 `tests/test_batch_preflight.py` covers globs, invalid glob patterns, directory targets, timeouts, broken/non-UTF-8/non-finite JSON, missing interpreters, `ValueError`/subprocess start errors, worker exceptions, parallel `--jobs` (barrier test, mixed pass/fail/timeout, order preservation), CLI validation with clean `--json` errors, empty matches and exit codes with a mocked subprocess, plus real Blender smoke tests on `example_table.py` and all six examples with `--jobs 4`; they are skipped when no Blender binary is found. A parallel batch test with two `model.py` scripts in different folders checks that scripts with the same output folder run one after another.
 
@@ -161,17 +161,41 @@ Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw
 
 Every CLI tool has a `--json` mode. Stdout contains exactly one strict JSON object (no `NaN`/`Infinity`, no extra text); progress lines go to stderr. The tables below are the contract and are checked by `tests/test_json_contract.py` against real CLI output without Blender. Values may be `null` when a field has no value; the listed keys are always present for that output.
 
-| Tool | Output | Keys |
-| --- | --- | --- |
-| `run.py` | `run` | `stage`, `script`, `out_dir`, `ok`, `failed`, `checks`, `error`, `error_stage`, `error_type`, `warnings`, `layout`, `renders`, `blender_returncode`, `seconds` |
-| `run.py` | `preflight (run.py)` | `stage`, `script`, `out_dir`, `ok`, `checks`, `failed`, `layout`, `warnings`, `error`, `dimensions`, `blender_returncode` |
-| `loop.py` | `loop` | `stage`, `script`, `out_dir`, `fixer`, `judge_model`, `ok`, `passed`, `stop_reason`, `rounds`, `failed`, `checks`, `warnings`, `final_script`, `history`, `error`, `message` |
-| `loop.py` | `preflight (loop.py)` | `stage`, `script`, `out_dir`, `ok`, `checks`, `failed`, `layout`, `warnings`, `error`, `dimensions`, `blender_returncode` |
-| `from_text.py` | `from_text` | `stage`, `description`, `out_dir`, `model`, `judge_model`, `start_script`, `loop_returncode`, `ok`, `failed`, `error`, `message` |
-| `judge.py` | `judge (no verdict)` | `stage`, `ok`, `description`, `renders_dir`, `render_count`, `model`, `failed`, `error`, `message`, `matches`, `score`, `problems`, `fix` |
-| `judge.py` | `judge (with verdict)` | `stage`, `ok`, `description`, `renders_dir`, `render_count`, `model`, `failed`, `error`, `message`, `matches`, `score`, `problems`, `fix`, `verdict` |
-| `batch_preflight.py` | `batch_preflight` | `stage`, `ok`, `count`, `passed`, `jobs`, `failed`, `scripts` |
-| `batch_preflight.py` | `batch_preflight (error)` | `stage`, `ok`, `count`, `passed`, `jobs`, `failed`, `scripts`, `error` |
+The first table lists the keys and the normal exit codes (`0` on success, `1` on failure or error). The second table lists the error cases: missing input file, broken arguments (`--json` with invalid, missing or unknown options) and timeout abort. In every error case stdout is one strict JSON object with the listed keys, `error` is a non-empty string and the exit code is the listed number.
+
+### JSON output keys
+
+| Tool | Output | Exit code | Keys |
+| --- | --- | --- | --- |
+| `run.py` | `run` | `0` / `1` | `stage`, `script`, `out_dir`, `ok`, `failed`, `checks`, `error`, `error_stage`, `error_type`, `warnings`, `layout`, `renders`, `blender_returncode`, `seconds` |
+| `run.py` | `preflight (run.py)` | `0` / `1` | `stage`, `script`, `out_dir`, `ok`, `checks`, `failed`, `layout`, `warnings`, `error`, `dimensions`, `blender_returncode` |
+| `loop.py` | `loop` | `0` / `1` | `stage`, `script`, `out_dir`, `fixer`, `judge_model`, `ok`, `passed`, `stop_reason`, `rounds`, `failed`, `checks`, `warnings`, `final_script`, `history`, `error`, `message` |
+| `loop.py` | `preflight (loop.py)` | `0` / `1` | `stage`, `script`, `out_dir`, `ok`, `checks`, `failed`, `layout`, `warnings`, `error`, `dimensions`, `blender_returncode` |
+| `from_text.py` | `from_text` | `0` / `1` | `stage`, `description`, `out_dir`, `model`, `judge_model`, `start_script`, `loop_returncode`, `ok`, `failed`, `error`, `message` |
+| `judge.py` | `judge (no verdict)` | `1` | `stage`, `ok`, `description`, `renders_dir`, `render_count`, `model`, `failed`, `error`, `message`, `matches`, `score`, `problems`, `fix` |
+| `judge.py` | `judge (with verdict)` | `0` / `1` | `stage`, `ok`, `description`, `renders_dir`, `render_count`, `model`, `failed`, `error`, `message`, `matches`, `score`, `problems`, `fix`, `verdict` |
+| `batch_preflight.py` | `batch_preflight` | `0` / `1` | `stage`, `ok`, `count`, `passed`, `jobs`, `failed`, `scripts`, `error` |
+| `batch_preflight.py` | `batch_preflight (error)` | `1` | `stage`, `ok`, `count`, `passed`, `jobs`, `failed`, `scripts`, `error` |
+
+### JSON error cases
+
+| Tool | Error case | Exit code | Output | Required |
+| --- | --- | --- | --- | --- |
+| `run.py` | missing input file | `1` | `run` | `error` non-null |
+| `run.py` | broken arguments | `1` | `run` | `error` non-null |
+| `run.py` | timeout | `1` | `run` | `error` non-null, `blender_returncode` non-null |
+| `loop.py` | missing input file | `1` | `loop` | `error` non-null |
+| `loop.py` | broken arguments | `1` | `loop` | `error` non-null |
+| `loop.py` | timeout | `1` | `loop` | `error` non-null |
+| `judge.py` | missing input file | `1` | `judge (no verdict)` | `error` non-null |
+| `judge.py` | broken arguments | `1` | `judge (no verdict)` | `error` non-null |
+| `judge.py` | timeout | `1` | `judge (with verdict)` | `error` non-null |
+| `from_text.py` | missing input/config | `1` | `from_text` | `error` non-null |
+| `from_text.py` | broken arguments | `1` | `from_text` | `error` non-null |
+| `from_text.py` | timeout | `1` | `from_text` | `error` non-null |
+| `batch_preflight.py` | missing input file | `1` | `batch_preflight (error)` | `error` non-null |
+| `batch_preflight.py` | broken arguments | `1` | `batch_preflight (error)` | `error` non-null |
+| `batch_preflight.py` | timeout | `1` | `batch_preflight` | `error` non-null |
 
 ## Build from a text description
 
