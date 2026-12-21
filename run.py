@@ -35,6 +35,7 @@ def find_blender(explicit):
         explicit,
         os.environ.get("BLENDER_BIN"),
         os.path.join(ROOT, "Blender.app", "Contents", "MacOS", "Blender"),
+        "/Applications/Blender.app/Contents/MacOS/Blender",
         shutil.which("blender"),
     ]
     for path in candidates:
