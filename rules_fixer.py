@@ -9,6 +9,8 @@ import json
 import math
 import re
 
+import cli_util
+
 RULE_BEGIN = "# >>> auto-fix"
 RULE_END = "# <<< auto-fix"
 RULE_STATE_PREFIX = "# auto-fix-state: "
@@ -21,25 +23,14 @@ def strip_rule_block(text):
 
 
 def _positive_float(value, default=None):
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    if not math.isfinite(number) or number <= 0.0:
+    number = cli_util.finite_number(value, None)
+    if number is None or number <= 0.0:
         return default
     return number
 
 
 def _finite_float(value, default=0.0):
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return number if math.isfinite(number) else default
+    return cli_util.finite_number(value, default)
 
 
 def _sanitize_rule_state(state):
@@ -70,8 +61,8 @@ def read_rule_state(script_text):
     for line in match.group(0).splitlines():
         if line.startswith(RULE_STATE_PREFIX):
             try:
-                state = json.loads(line[len(RULE_STATE_PREFIX):])
-            except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+                state = cli_util.decode_json(line[len(RULE_STATE_PREFIX):])
+            except (TypeError, ValueError, RecursionError):
                 return {}
             return _sanitize_rule_state(state)
     return {}
@@ -102,10 +93,13 @@ def merge_floating_moves(previous, current):
                 names = [names]
             try:
                 key = tuple(str(name) for name in names)
-                values = [float(delta[i]) if i < len(delta) else 0.0 for i in range(3)]
+                values = [
+                    _finite_float(delta[i], None) if i < len(delta) else 0.0
+                    for i in range(3)
+                ]
             except (TypeError, ValueError, KeyError, IndexError):
                 continue
-            if not key or not all(math.isfinite(value) for value in values):
+            if not key or any(value is None for value in values):
                 continue
             if key not in merged:
                 order.append(key)

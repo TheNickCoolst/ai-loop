@@ -7,6 +7,7 @@ import os
 import sys
 import types
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -76,6 +77,28 @@ class RulesFixerModuleTests(unittest.TestCase):
         cleaned = rules_fixer.strip_rule_block(combined)
         self.assertNotIn(rules_fixer.RULE_BEGIN, cleaned)
         self.assertEqual(rules_fixer.read_rule_state(cleaned), {})
+
+    def test_rule_state_is_strict_json_and_float_helpers_use_cli_util(self):
+        nan_line = '{"cleanup": true, "target_size": NaN, "moves": []}'
+        nan_text = (SCRIPT + "\n" + rules_fixer.RULE_BEGIN + "\n"
+                    + rules_fixer.RULE_STATE_PREFIX + nan_line + "\n" + rules_fixer.RULE_END + "\n")
+        self.assertEqual(rules_fixer.read_rule_state(nan_text), {})
+        string_target = '{"cleanup": true, "target_size": "2.0"}'
+        string_text = (SCRIPT + "\n" + rules_fixer.RULE_BEGIN + "\n"
+                       + rules_fixer.RULE_STATE_PREFIX + string_target + "\n" + rules_fixer.RULE_END + "\n")
+        state = rules_fixer.read_rule_state(string_text)
+        self.assertTrue(state["cleanup"])
+        self.assertNotIn("target_size", state)
+        self.assertIsNone(rules_fixer._positive_float(float("nan")))
+        self.assertIsNone(rules_fixer._positive_float("2.0"))
+        self.assertIsNone(rules_fixer._positive_float(True))
+        self.assertEqual(rules_fixer._positive_float(2), 2.0)
+        self.assertEqual(rules_fixer._finite_float(float("inf"), 7.0), 7.0)
+        self.assertEqual(rules_fixer._finite_float("2.5"), 0.0)
+        self.assertEqual(rules_fixer._finite_float(True), 0.0)
+        self.assertEqual(
+            rules_fixer.merge_floating_moves([], [{"objects": ["Top"], "delta": ["1", 0, 0]}]), []
+        )
 
 
 class RepairPromptModuleTests(unittest.TestCase):
@@ -253,6 +276,89 @@ class LlmClientModuleTests(unittest.TestCase):
             content = llm_client.chat_completion(self._cfg(), "sys", "user")
         self.assertEqual(content, "ok \ufffd done")
 
+    def test_non_http_urls_are_rejected_before_request(self):
+        for url in ("ftp://example.test/v1", "file:///tmp/model.py", "example.test/v1",
+                    "http://", "https://"):
+            with self.subTest(url=url):
+                cfg = {"url": url, "model": "m"}
+                with mock.patch.object(llm_client.urllib.request, "urlopen",
+                                       side_effect=AssertionError("must not send")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(cfg, "sys", "user")
+                self.assertIn("http or https", str(ctx.exception))
+
+    def test_bad_temperature_and_max_tokens_are_rejected_before_request(self):
+        for temperature in (float("nan"), float("inf"), float("-inf"), True, "0.1", None):
+            with self.subTest(temperature=temperature):
+                with mock.patch.object(llm_client.urllib.request, "urlopen",
+                                       side_effect=AssertionError("must not send")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(
+                            self._cfg(), "sys", "user", temperature=temperature
+                        )
+                self.assertIn("temperature", str(ctx.exception))
+        for max_tokens in (0, -1, 1.5, "10", True, None):
+            with self.subTest(max_tokens=max_tokens):
+                with mock.patch.object(llm_client.urllib.request, "urlopen",
+                                       side_effect=AssertionError("must not send")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(self._cfg(), "sys", "user", max_tokens=max_tokens)
+                self.assertIn("max_tokens", str(ctx.exception))
+
+    def test_oversized_reply_is_reported_not_truncated(self):
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return b"x" * (llm_client.MAX_REPLY_BYTES + 1)
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", return_value=_Resp()):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertIn("too large", str(ctx.exception))
+
+    def test_http_error_body_is_included_and_truncated(self):
+        error = urllib.error.HTTPError(
+            "http://example.test/v1/chat/completions", 400, "Bad Request", {},
+            io.BytesIO(b"y" * 5000),
+        )
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=error), \
+                mock.patch.object(llm_client.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        message = str(ctx.exception)
+        self.assertIn("HTTP 400", message)
+        self.assertIn("Bad Request", message)
+        self.assertIn("y" * 100, message)
+        self.assertLess(message.count("y"), llm_client.MAX_ERROR_BODY_CHARS + 1)
+
+    def test_empty_or_whitespace_content_is_rejected(self):
+        class _Resp:
+            def __init__(self, reply):
+                self.reply = reply
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return self.reply
+
+        for content in ("", "   \n"):
+            with self.subTest(content=content):
+                reply = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+                with mock.patch.object(llm_client.urllib.request, "urlopen", return_value=_Resp(reply)):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(self._cfg(), "sys", "user")
+                self.assertIn("could not read the LLM reply", str(ctx.exception))
+                self.assertIn("empty", str(ctx.exception))
+
 
 class ReportUtilsModuleTests(unittest.TestCase):
     def _report(self, **overrides):
@@ -271,6 +377,26 @@ class ReportUtilsModuleTests(unittest.TestCase):
         first = report_utils.signature(self._report())
         self.assertEqual(first, report_utils.signature(self._report()))
         self.assertNotEqual(first, report_utils.signature(self._report(warnings=["changed"])))
+
+    def test_passed_rejects_malformed_or_empty_checks(self):
+        for report in (None, [], "x", 7, {}, {"ok": True}, {"ok": True, "checks": None},
+                       {"ok": True, "checks": ["x"]}, {"ok": True, "checks": {}},
+                       {"ok": True, "error": ["bad"], "checks": {"watertight": True}}):
+            with self.subTest(report=report):
+                self.assertFalse(report_utils.passed(report))
+
+    def test_signature_is_strict_json_safe_for_non_finite_and_odd_values(self):
+        odd = object()
+        report = self._report(
+            checks={"watertight": True, "extra": odd},
+            warnings=[float("nan")], dimensions=[float("inf"), "bad", None],
+            error=123, layout={"z_min": float("-inf"), "support": "bad",
+                               "floating_parts": [{"name": float("nan")}, "bad"]},
+        )
+        signature = report_utils.signature(report)
+        self.assertEqual(len(signature), 40)
+        self.assertEqual(signature, report_utils.signature(report))
+        self.assertEqual(report_utils.signature(None), report_utils.signature({}))
 
     def test_print_round_output(self):
         report = self._report(
