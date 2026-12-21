@@ -136,6 +136,8 @@ python3 ai-loop/batch_preflight.py "my_models/*.py" --json --out ai-loop/out/pre
 
 `tests/test_errors.py` covers error branches: non-UTF-8 process output from git/gh/git-less tools and child scripts (decoded with `errors="replace"`, no crash), `autopr.py` main exits (not a GitHub remote, no changes, missing patch, branch exists), HTTP failures in `loop.chat_completion` (400 no retry, 500/429 retried, invalid JSON, null content, empty choices, connection errors), and `judge.judge_renders` with no renders, a missing render file, HTTP errors and non-JSON replies.
 
+`tests/test_e2e_blender.py` is a hybrid end-to-end test (skipped without a Blender binary): a fake OpenAI HTTP server plays text LLM and vision judge, while real Blender runs the whole `from_text.py` -> `loop.py --fixer llm` path. Round 1 builds a floating cube; real Blender and `geometry_diag` report `on_ground=false` with `z_min = 1.75 m`. The fake text model returns a fixed cube. Real Blender renders 4 real PNGs, the fake vision judge receives those 4 base64 PNGs plus the measured layout facts and returns a green verdict, and `history.json` / `judge.json` / `final.py` record the pass.
+
 ## Build from a text description
 
 `from_text.py` builds a model from a text description. It needs a language model. The first prompt asks for a correct layout (stands on Z = 0, right way up, no floating part). The repair loop passes the measured layout facts and the vision judge to every round: `tests/test_e2e.py` runs this full cycle against a local fake OpenAI server (text LLM + vision judge, Blender mocked) from a broken layout in round 1 to a passing model in round 2.
