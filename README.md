@@ -191,6 +191,8 @@ The first table lists the keys and the normal exit codes (`0` on success, `1` on
 | `loop.py` | missing input file | `1` | `loop` | `error` non-null |
 | `loop.py` | broken arguments | `1` | `loop` | `error` non-null |
 | `loop.py` | timeout | `1` | `loop` | `error` non-null |
+| `loop.py` | invalid keep-rounds | `1` | `loop` | `error` non-null |
+| `loop.py` | invalid max-rounds | `1` | `loop` | `error` non-null |
 | `judge.py` | missing input file | `1` | `judge (no verdict)` | `error` non-null |
 | `judge.py` | broken arguments | `1` | `judge (no verdict)` | `error` non-null |
 | `judge.py` | timeout | `1` | `judge (with verdict)` | `error` non-null |
