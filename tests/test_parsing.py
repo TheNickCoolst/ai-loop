@@ -252,7 +252,8 @@ class JudgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
             render = os.path.join(tmp, "front.png")
             with open(render, "wb") as handle:
-                handle.write(b"png")
+                handle.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 17
+                             + b"\x00\x00\x00\x00IEND\xaeB`\x82")
             verdict = judge.judge_renders("a table", [render], "http://x/v1", "vision", layout=layout)
         self.assertIsNone(verdict["error"])
         self.assertFalse(verdict["matches"])

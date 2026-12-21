@@ -27,6 +27,9 @@ import geometry_diag  # noqa: E402
 
 DESCRIPTION = "a simple wooden table with four legs"
 
+VALID_PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 17
+             + b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
 BROKEN_SCRIPT = """import bpy
 # broken table: tabletop at the bottom, one leg floating in the air
 print("broken")
@@ -170,7 +173,7 @@ class FakeOpenAITests(unittest.TestCase):
         for name in ("front", "right", "back", "iso"):
             path = os.path.join(renders_dir, name + ".png")
             with open(path, "wb") as handle:
-                handle.write(b"\x89PNG\r\n\x1a\n" + name.encode("ascii"))
+                handle.write(VALID_PNG)
             paths.append(path)
         return paths
 

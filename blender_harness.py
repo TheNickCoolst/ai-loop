@@ -256,6 +256,14 @@ def _add_sun(name, energy, rot_deg):
 
 
 def _normalized_positive_int(value, default):
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value if value > 0 else default
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer() or value <= 0:
+            return default
+        return int(value)
     try:
         number = int(value)
     except (TypeError, ValueError, OverflowError):
@@ -352,12 +360,20 @@ def render_views(out_dir, resolution, samples, stats):
         path = os.path.join(out_dir, f"{name}.png")
         scene.render.filepath = path
         bpy.ops.render.render(write_still=True)
-        if os.path.exists(path):
+        try:
+            size = os.path.getsize(path) if os.path.isfile(path) else 0
+        except OSError:
+            size = 0
+        if size > 0:
             rendered.append(path)
+        else:
+            stats.setdefault("warnings", []).append(f"render did not write a file: {path}")
     return rendered
 
 
 def _parse_positive_int(raw, name):
+    if isinstance(raw, bool):
+        raise SystemExit(f"{name} must be a positive integer, got {raw!r}")
     try:
         value = int(raw)
     except (TypeError, ValueError, OverflowError):

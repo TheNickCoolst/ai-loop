@@ -104,6 +104,9 @@ class HelpFlagConsistencyTests(unittest.TestCase):
         for name in ("geometry_diag.py", "repair_prompts.py", "blender_harness.py"):
             with self.subTest(script=name):
                 self.assertNotIn("def _json_safe", _read(name))
+        self.assertNotIn("def _finite", _read("repair_prompts.py"))
+        self.assertIn("characters omitted", readme)
+        self.assertIn("non-PNG render files", readme)
 
     def test_external_flags_are_real_readme_examples(self):
         readme = _read("README.md")

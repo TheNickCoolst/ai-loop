@@ -18,6 +18,9 @@ if ROOT not in sys.path:
 
 import judge  # noqa: E402
 
+VALID_PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 17
+             + b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
 
 class ParseVerdictNormalizationTests(unittest.TestCase):
     def _parse(self, **fields):
@@ -87,6 +90,9 @@ class ParseVerdictNormalizationTests(unittest.TestCase):
         self.assertIsNone(judge.parse_verdict("```json\n{\"score\": 9}\n```"))
         self.assertIsNone(judge.parse_verdict("```json\n{broken\n```"))
         self.assertIsNone(judge.parse_verdict("I see a mug."))
+        self.assertIsNone(judge.parse_verdict(None))
+        self.assertIsNone(judge.parse_verdict(123))
+        self.assertIsNone(judge.parse_verdict(["x"]))
 
 
 class _FakeResponse:
@@ -113,7 +119,7 @@ class JudgeRendersRobustnessTests(unittest.TestCase):
             if paths is None:
                 render = os.path.join(tmp, "front.png")
                 with open(render, "wb") as handle:
-                    handle.write(b"\x89PNG\r\n\x1a\nfake")
+                    handle.write(VALID_PNG)
                 paths = [render]
             with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen):
                 return judge.judge_renders("a mug", paths, "http://x/v1", "vision", key="k")
@@ -200,6 +206,26 @@ class JudgeRendersRobustnessTests(unittest.TestCase):
         verdict = judge.judge_renders(None, 42, "http://x/v1", "vision")
         self.assertIn("error", verdict)
 
+    def test_empty_damaged_and_non_png_render_files_are_rejected(self):
+        def fake_urlopen(request, timeout=0):
+            raise AssertionError("must not send a request")
+
+        cases = [
+            (b"", "empty"),
+            (b"not a png", "not a PNG"),
+            (VALID_PNG[:-2], "damaged or truncated"),
+            (b"\x89PNG\r\n\x1a\n" + b"\x00" * 10, "damaged or truncated"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(expected=expected, length=len(raw)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    render = os.path.join(tmp, "front.png")
+                    with open(render, "wb") as handle:
+                        handle.write(raw)
+                    verdict = self._call(fake_urlopen, paths=[render])
+                self.assertIn("could not read render", verdict["error"])
+                self.assertIn(expected, verdict["error"])
+
 
 class JudgeCliTests(unittest.TestCase):
     def _make_renders(self, tmp):
@@ -207,7 +233,7 @@ class JudgeCliTests(unittest.TestCase):
         os.makedirs(renders)
         for name in ("front", "right", "back", "iso"):
             with open(os.path.join(renders, name + ".png"), "wb") as handle:
-                handle.write(b"\x89PNG\r\n\x1a\nfake")
+                handle.write(VALID_PNG)
         return renders
 
     def _run(self, argv, fake_urlopen=None, env=None):
@@ -379,6 +405,17 @@ class JudgeCliTests(unittest.TestCase):
         self.assertEqual(summary["failed"], ["renders"])
         self.assertIn("missing render files", summary["error"])
         self.assertIn("iso.png", summary["error"])
+
+    def test_json_empty_render_file_is_clean_json_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            renders = self._make_renders(tmp)
+            with open(os.path.join(renders, "front.png"), "wb"):
+                pass
+            code, out, _, _ = self._run(self._url_args(renders, ("--json",)))
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["renders"])
+        self.assertIn("empty", summary["error"])
 
     def test_json_endpoint_timeout_is_clean_json(self):
         def fake_urlopen(request, timeout=0):

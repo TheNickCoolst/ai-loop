@@ -338,6 +338,32 @@ class RenderViewsTests(unittest.TestCase):
         self.assertTrue(math.isfinite(scene.camera.data.clip_start))
         self.assertTrue(math.isfinite(scene.camera.data.clip_end))
 
+    def test_normalized_positive_int_rejects_bad_values(self):
+        module = _load_harness(FakeBpy(Scene()))
+        for value in (True, False, None, 0, -4, 1.5, float("nan"), "bad"):
+            with self.subTest(value=value):
+                self.assertEqual(module._normalized_positive_int(value, 16), 16)
+        self.assertEqual(module._normalized_positive_int(2.0, 16), 2)
+        self.assertEqual(module._normalized_positive_int("64", 16), 64)
+
+    def test_render_views_warns_when_render_writes_nothing_or_empty_file(self):
+        for mode in ("missing", "empty"):
+            with self.subTest(mode=mode):
+                scene = Scene(allowed_engines=("BLENDER_EEVEE",))
+                module = _load_harness(FakeBpy(scene))
+                if mode == "missing":
+                    module.bpy.ops.render.render = lambda write_still=False: None
+                else:
+                    def write_empty(write_still=False):
+                        with open(scene.render.filepath, "wb"):
+                            pass
+                    module.bpy.ops.render.render = write_empty
+                stats = {"bbox_min": [0.0, 0.0, 0.0], "bbox_max": [1.0, 1.0, 1.0], "warnings": []}
+                with tempfile.TemporaryDirectory() as tmp:
+                    rendered = module.render_views(tmp, 64, 2, stats)
+                self.assertEqual(rendered, [])
+                self.assertTrue(any("render did not write a file" in note for note in stats["warnings"]))
+
 
 class AnalyzeSceneTests(unittest.TestCase):
     def _module(self, objects):
@@ -407,10 +433,12 @@ class ParseArgsTests(unittest.TestCase):
                 handle.write("x")
             cases = [
                 ([], "usage"),
+                ([script], "usage"),
                 ([os.path.join(tmp, "missing.py"), out], "build script not found"),
                 ([script, file_out], "not a directory"),
                 ([script, out, "0"], "resolution"),
                 ([script, out, "abc"], "resolution"),
+                ([script, out, "1.5"], "resolution"),
                 ([script, out, "64", "0"], "samples"),
                 ([script, out, "64", "bad"], "samples"),
             ]
@@ -419,6 +447,14 @@ class ParseArgsTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         self._parse(argv)
                     self.assertIn(expected, str(ctx.exception))
+
+    def test_parse_positive_int_rejects_bool_and_non_numeric_directly(self):
+        module = _load_harness(FakeBpy(Scene()))
+        for raw in (True, False, None, "1.5", 0, -3):
+            with self.subTest(raw=raw):
+                with self.assertRaises(SystemExit) as ctx:
+                    module._parse_positive_int(raw, "resolution")
+                self.assertIn("resolution", str(ctx.exception))
 
 
 class MainStageTests(unittest.TestCase):

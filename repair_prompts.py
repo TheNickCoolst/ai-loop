@@ -1,7 +1,6 @@
 """Prompts for the LLM repair loop: system rules, layout facts and user prompt."""
 
 import json
-import math
 
 import cli_util
 
@@ -59,14 +58,16 @@ For cups, mugs and vases, the body must be hollow: start from create_cone with c
 Answer with one fenced ```python code block that contains the complete new script and nothing else."""
 
 
-def _finite(value, default=None):
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return number if math.isfinite(number) else default
+MAX_SCRIPT_CHARS = 20_000
+MAX_ERROR_CHARS = 4_000
+
+
+def _truncate_block(text, limit, label):
+    """Cut an extremely long prompt block with a clear marker instead of silently dropping text."""
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return text[:limit] + f"\n... [{label} truncated: {omitted} characters omitted] ..."
 
 
 def _fmt(value):
@@ -75,14 +76,13 @@ def _fmt(value):
         if value.strip().lower() in ("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
             return "unknown"
         return value
-    if _finite(value) is None:
+    if cli_util.finite_number(value, None) is None:
         return "unknown"
     return str(value)
 
 
 def _number(value, default=0.0):
-    number = _finite(value)
-    return default if number is None else number
+    return cli_util.finite_number(value, default)
 
 
 def _clamp(value, low, high):
@@ -234,6 +234,9 @@ def build_user_prompt(script_text, report, task="", history=None):
         "degenerate_faces", "loose_parts", "layout", "checks",
     )
     report_safe = _json_safe({key: report.get(key) for key in report_keys})
+    if isinstance(report_safe.get("error"), str):
+        report_safe["error"] = _truncate_block(report_safe["error"], MAX_ERROR_CHARS, "error")
+    script_for_prompt = _truncate_block(script_text.rstrip(), MAX_SCRIPT_CHARS, "build script")
     renders_raw = report.get("renders")
     if isinstance(renders_raw, (list, tuple)):
         renders = [str(item) for item in renders_raw] or ["none"]
@@ -245,7 +248,7 @@ def build_user_prompt(script_text, report, task="", history=None):
         json.dumps(report_safe, indent=2, allow_nan=False),
         "Renders (for your information, not shown here): " + ", ".join(renders),
         "Current build script:",
-        "```python\n" + script_text.rstrip() + "\n```",
+        "```python\n" + script_for_prompt + "\n```",
         "Write the complete corrected build script.",
     ]
     return "\n\n".join(user_blocks)

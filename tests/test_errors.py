@@ -42,6 +42,8 @@ from_text = _load("ai_errors_from_text", "from_text.py")
 geometry_diag = _load("ai_errors_geometry_diag", "geometry_diag.py")
 
 SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+VALID_PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 17
+             + b"\x00\x00\x00\x00IEND\xaeB`\x82")
 
 
 def _write_executable(path, text):
@@ -321,7 +323,7 @@ class JudgeRenderEdgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             render = os.path.join(tmp, "front.png")
             with open(render, "wb") as handle:
-                handle.write(b"png")
+                handle.write(VALID_PNG)
             with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen):
                 return judge.judge_renders("a mug", [render], "http://x/v1", "vision")
 
@@ -366,7 +368,7 @@ class JudgeRenderProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             render = os.path.join(tmp, "front.png")
             with open(render, "wb") as handle:
-                handle.write(b"png")
+                handle.write(VALID_PNG)
             paths = [render] if render_paths is None else render_paths(render)
             with mock.patch.object(judge.urllib.request, "urlopen", side_effect=fake_urlopen):
                 return judge.judge_renders(description, paths, "http://x/v1", "vision")

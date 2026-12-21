@@ -143,6 +143,35 @@ class RepairPromptModuleTests(unittest.TestCase):
         self.assertIn("Checks that must pass:", prompt)
         self.assertIn("Renders (for your information, not shown here): none", prompt)
 
+    def test_normal_script_and_error_are_not_marked_truncated(self):
+        prompt = repair_prompts.build_user_prompt(
+            SCRIPT, _open_report(error="RuntimeError: boom")
+        )
+        self.assertNotIn("truncated", prompt)
+        self.assertIn("RuntimeError: boom", prompt)
+        self.assertIn(SCRIPT.strip(), prompt)
+
+    def test_extremely_long_script_and_error_blocks_are_truncated_with_marker(self):
+        long_script = "import bpy\n" + "x = 1\n" * (repair_prompts.MAX_SCRIPT_CHARS // 5 + 500)
+        long_error = (
+            "Traceback (most recent call last):\n"
+            + "Error line\n" * (repair_prompts.MAX_ERROR_CHARS // 10 + 500)
+        )
+        report = _open_report(error=long_error, layout={
+            "z_min": 0.0, "z_max": 1.0, "height": 1.0, "ground_tolerance": 0.02,
+            "on_ground": True, "floating": False, "below_ground": False,
+            "support": {"evaluated": True, "inverted_support": False, "band_fraction": 0.15,
+                        "bottom_area": 0.1, "top_area": 0.2},
+            "floating_parts": [], "connectivity": {"evaluated": True}, "overlaps": [], "shells": [],
+        })
+        prompt = repair_prompts.build_user_prompt(long_script, report)
+        self.assertIn("build script truncated", prompt)
+        self.assertIn("error truncated", prompt)
+        self.assertIn("World-space layout measured by the harness", prompt)
+        self.assertIn("lowest point z_min = 0.0 m", prompt)
+        self.assertLess(len(prompt), len(long_script) + len(long_error))
+        self.assertNotIn("Error line\n" * (repair_prompts.MAX_ERROR_CHARS // 10), prompt)
+
 
 class LlmClientModuleTests(unittest.TestCase):
     def test_extract_code_direct(self):
