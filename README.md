@@ -126,7 +126,9 @@ python3 ai-loop/batch_preflight.py "my_models/*.py" --jobs 4 --json --out ai-loo
 
 `tests/test_batch_preflight.py` covers globs, timeouts, broken JSON, missing interpreters, worker exceptions, parallel `--jobs` (barrier test, mixed pass/fail/timeout, order preservation), CLI validation, empty matches and exit codes with a mocked subprocess, plus real Blender smoke tests on `example_table.py` and all four examples with `--jobs 4`; they are skipped when no Blender binary is found.
 
-CLI limits are validated in a shared `cli_util.py` (`require_positive`, `require_range`) used by `loop.py`, `from_text.py`, `run.py` and `batch_preflight.py`. The layout prompt block of `loop.py` sits in its own `format_layout_prompt(layout)` function.
+CLI limits are validated in a shared `cli_util.py` (`require_positive`, `require_range`) used by `loop.py`, `from_text.py`, `run.py` and `batch_preflight.py`. The repair loop is split into small modules that `loop.py` re-exports for existing callers: `rules_fixer.py` (rules fixer and state block), `repair_prompts.py` (system prompt, `format_layout_prompt`, `build_user_prompt`), `llm_client.py` (`chat_completion`, `extract_code`) and `report_utils.py` (`passed`, `signature`, `print_round`). `tests/test_modules.py` covers those modules directly and checks the re-exports.
+
+In `blender_harness.py`, world/engine/sample setup catches specific Blender exceptions and records a warning in the report instead of hiding it; a failure in build, analyze, render or save records a structured `error_stage` and `error_type` next to the traceback. `tests/test_harness_units.py` covers these paths offline with fake bpy modules, and the real Blender tests check the error stages.
 
 `tests/test_run.py` covers `run.py` itself: `find_blender` lookup order, `parse_report`, `print_summary`, `--diagnose-only`, timeout and error handling, and exit codes. Its real Blender test runs `loop.py --fixer rules` on an open, floating plane script and checks that round 2 passes and `final.py` also passes `run.py`; it is skipped when no Blender binary is found.
 
