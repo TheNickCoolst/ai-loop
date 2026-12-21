@@ -252,6 +252,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--fixer") + 1], "llm")
         self.assertEqual(cmd[cmd.index("--task") + 1], "a red mug")
         self.assertEqual(cmd[cmd.index("--max-rounds") + 1], "3")
+        self.assertEqual(cmd[cmd.index("--keep-rounds") + 1], "10")
         self.assertEqual(cmd[cmd.index("--target-size") + 1], "0.5")
         self.assertEqual(cmd[cmd.index("--res") + 1], "64")
         self.assertEqual(cmd[cmd.index("--samples") + 1], "2")
@@ -459,6 +460,7 @@ class MainTests(unittest.TestCase):
     def test_json_invalid_args_and_validation_return_clean_json(self):
         cases = [
             (["--max-rounds", "0"], "--max-rounds"),
+            (["--keep-rounds", "0"], "--keep-rounds"),
             (["--res", "-1"], "--res"),
             (["--samples", "0"], "--samples"),
             (["--timeout", "0"], "--timeout"),

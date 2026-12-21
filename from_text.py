@@ -115,6 +115,8 @@ def main():
     parser.add_argument("description", help="text description of the model")
     parser.add_argument("--out", help="output folder (default: ai-loop/out/text-<slug>)")
     parser.add_argument("--max-rounds", type=int, default=5, help="maximum Blender runs in the repair loop (default 5)")
+    parser.add_argument("--keep-rounds", "--keep", dest="keep_rounds", type=int, default=loop.DEFAULT_KEEP_ROUNDS,
+                        help="maximum round folders kept in the output folder; oldest are removed (default 10)")
     parser.add_argument("--target-size", type=float, default=1.0, help="target largest dimension in meters (default 1.0)")
     parser.add_argument("--res", type=int, default=512, help="render resolution")
     parser.add_argument("--samples", type=int, default=16, help="render samples")
@@ -230,6 +232,7 @@ def main():
         "--fixer", "llm",
         "--task", args.description,
         "--max-rounds", str(args.max_rounds),
+        "--keep-rounds", str(args.keep_rounds),
         "--target-size", str(args.target_size),
         "--res", str(args.res),
         "--samples", str(args.samples),

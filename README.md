@@ -88,7 +88,7 @@ Fixers (`--fixer auto|rules|llm`):
 
   Key (optional): `BLENDER_AI_LLM_KEY`. Works with a local Ollama server or any hosted OpenAI-compatible API. Without URL and model, `auto` falls back to `rules`.
 
-Options: `--max-rounds 5`, `--target-size 1.0`, `--task "<text>"`, `--res 512`, `--samples 16`, `--timeout 300`, `--out <dir>`, `--fixer auto|rules|llm`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--diagnose-only`, `--json`.
+Options: `--max-rounds 5`, `--keep-rounds 10` (alias `--keep`), `--target-size 1.0`, `--task "<text>"`, `--res 512`, `--samples 16`, `--timeout 300`, `--out <dir>`, `--fixer auto|rules|llm`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--diagnose-only`, `--json`.
 
 Stop conditions: all checks pass, `--max-rounds` is reached, a round gives the same result as the round before, or the fixer has no fix.
 
@@ -103,6 +103,10 @@ Exit code 0: a round passed all checks and the artifacts were written. Exit code
 `loop.py` removes old `history.json` and `final.py` before a run, reads the start script strictly as UTF-8 and reports unreadable start scripts with a clear error, checks that the `report.json` from `run.py` is a JSON object, handles non-dict `checks`, `layout`, `warnings` and non-dict judge verdicts in the failure path without crashing, and reports write errors for `current.py`, round `build.py`, `judge.json`, `final.py` and `history.json` cleanly. `rules_fixer.read_rule_state` sanitizes corrupt or mistyped `# auto-fix-state` JSON (bad booleans, target size, moves); `merge_floating_moves` and `floating_obj_moves` ignore malformed entries and non-finite vectors. `--json` prints one clean JSON summary on stdout (`stage: loop`, `ok`, `passed`, `fixer`, `judge_model`, `stop_reason`, `rounds`, `failed`, `checks`, `warnings`, `final_script`, `history`, `error`, `message`); round output and progress lines go to stderr, and config/input/output errors stay valid JSON with exit 1.
 
 The original script is never changed.
+
+### Output size and rotation
+
+`run.py` and `batch_preflight.py` overwrite fixed file names (`report.json`, `scene.blend`, four renders per run) in their output folder, so repeated runs stay bounded. `judge.py` writes no files. `loop.py` and `from_text.py` keep one folder per round (`round_1`, `round_2`, ...); to cap disk use, `--keep-rounds N` (alias `--keep`; default 10) keeps at most N round folders in the output folder. Before each round and after the run, the oldest round folders by modification time (including stale `round_*` folders from earlier runs) are removed together with their renders, reports and files. The round that is currently running is protected, and the last round of the run is kept; `current.py`, `final.py`, `history.json` and the start script are never deleted. `from_text.py` accepts the same option and passes it to `loop.py`. `--keep-rounds`/`--keep` must be a positive integer; invalid values stop with a clear error before Blender runs.
 
 ### Pre-flight check: `--diagnose-only`
 
@@ -143,7 +147,7 @@ Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw
 
 `tests/test_run.py` covers `run.py` itself: `find_blender` lookup order, `parse_report` (including bytes, invalid UTF-8 and non-finite JSON rejection), strict `write_report`, `print_summary`, `--diagnose-only`, timeout and error handling, clean `--json` errors for invalid numeric args, missing script/Blender/output folder, subprocess decode/OS errors, and exit codes. A hanging fake Blender script writes a partial PNG and starts a child process; `run.py --timeout 1` kills the whole process group, reports the killed exit code in clean JSON, and removes the partial PNG. A real Blender test uses a script with `time.sleep(30)` and `--timeout 1` to check the same timeout path with the real binary. Its real Blender test runs `loop.py --fixer rules` on an open, floating plane script and checks that round 2 passes and `final.py` also passes `run.py`; it is skipped when no Blender binary is found.
 
-`tests/test_loop.py` covers the loop, rule fixer edge cases, `--json` summaries (success, failed checks, build error, config/input/output errors, clean stdout/stderr split), corrupt existing `history.json`/stale artifacts, directory/write errors for `history.json`/`final.py`/`current.py`, unreadable start scripts, malformed rule state and malformed floating moves, and `print_round` stream/malformed fields.
+`tests/test_loop.py` covers the loop, rule fixer edge cases, `--json` summaries (success, failed checks, build error, config/input/output errors, clean stdout/stderr split), corrupt existing `history.json`/stale artifacts, directory/write errors for `history.json`/`final.py`/`current.py`, unreadable start scripts, malformed rule state and malformed floating moves, `print_round` stream/malformed fields, and round-folder rotation with real files (oldest group deleted, current round protected, stale old `round_*` folders removed, `--keep-rounds`/`--keep` validation).
 
 `tests/test_from_text.py` covers `from_text.py` offline: `slugify`, `generate_script` retries on HTTP/runtime errors and replies without code (including a custom log callback), the error exit when the model gives no script, `write_text_file` errors (including Unicode errors), the `request.txt` and `start.py` output files, the default `out/text-<slug>` folder, the judge key/URL fallback (`--judge-key`, `BLENDER_AI_VISION_KEY`, then the text LLM key), and `--json` summaries for success, loop/generation/config/output/loop-start failures, invalid CLI arguments, decode errors, non-UTF-8 loop output and `ValueError`/`OSError` start errors with clean stdout JSON and progress on stderr.
 
@@ -216,7 +220,7 @@ Steps:
 1. The model gets the description and the mesh rules, and writes a build script (`start.py`). A reply without Python code is retried (3 tries).
 2. `loop.py` runs the script, checks the mesh, renders 4 views and repairs the script with the LLM until all checks pass or the loop stops. Every repair prompt contains the description, so fixes keep the goal.
 
-Options: `--out`, `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--timeout 300`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--json`.
+Options: `--out`, `--max-rounds 5`, `--keep-rounds 10` (alias `--keep`), `--target-size 1.0`, `--res 512`, `--samples 16`, `--timeout 300`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--json`.
 
 `--json` prints one clean JSON summary on stdout (`stage: from_text`, `ok`, `failed`, `error`, `message`, `description`, `out_dir`, `model`, `judge_model`, `start_script`, `loop_returncode`); progress lines and the `loop.py` output go to stderr. Missing model config, invalid CLI values, output-folder or write errors (including Unicode write errors), generation failures, failed loop starts (`OSError`/`ValueError`), decode errors, non-UTF-8 `loop.py` output (decoded with replacement on stderr) and non-zero loop exits become clean JSON errors with exit 1 in `--json` mode; without `--json`, argparse errors keep exit code 2, write and start failures print `FAIL: ...` and config/folder errors still exit with the clear message.
 

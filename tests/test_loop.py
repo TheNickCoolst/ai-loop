@@ -412,6 +412,98 @@ class LoopIntegrationTests(unittest.TestCase):
         )
 
 
+class RoundRotationTests(unittest.TestCase):
+    def _make_round(self, out_dir, index, mtime):
+        round_dir = os.path.join(out_dir, f"round_{index}")
+        os.makedirs(os.path.join(round_dir, "renders"), exist_ok=True)
+        with open(os.path.join(round_dir, "renders", "front.png"), "wb") as handle:
+            handle.write(b"real render bytes")
+        with open(os.path.join(round_dir, "report.json"), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"ok": True, "round": index}))
+        with open(os.path.join(round_dir, "history.json"), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"round": index}))
+        os.utime(round_dir, (mtime, mtime))
+        return round_dir
+
+    def test_prune_round_dirs_removes_oldest_group_with_real_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            one = self._make_round(tmp, 1, 1001.0)
+            two = self._make_round(tmp, 2, 1002.0)
+            three = self._make_round(tmp, 3, 1003.0)
+            removed = loop.prune_round_dirs(tmp, 2)
+            self.assertEqual(removed, [one])
+            self.assertFalse(os.path.exists(one))
+            for path in (two, three):
+                self.assertTrue(os.path.isfile(os.path.join(path, "renders", "front.png")))
+                self.assertTrue(os.path.isfile(os.path.join(path, "report.json")))
+                self.assertTrue(os.path.isfile(os.path.join(path, "history.json")))
+
+    def test_prune_round_dirs_protects_the_current_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            one = self._make_round(tmp, 1, 1001.0)
+            two = self._make_round(tmp, 2, 1002.0)
+            three = self._make_round(tmp, 3, 1003.0)
+            removed = loop.prune_round_dirs(tmp, 2, protect={1})
+            self.assertEqual(removed, [two])
+            self.assertTrue(os.path.isdir(one))
+            self.assertFalse(os.path.exists(two))
+            self.assertTrue(os.path.isdir(three))
+            self.assertTrue(os.path.isfile(os.path.join(one, "renders", "front.png")))
+
+    def test_loop_rotation_keeps_newest_groups_and_protects_current_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "model.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write(SCRIPT)
+            out = os.path.join(tmp, "out")
+            stale = self._make_round(out, 99, 100.0)
+            calls = {"rounds": 0, "fixes": 0}
+
+            def fake_round(script_path, round_dir, args):
+                calls["rounds"] += 1
+                self.assertTrue(os.path.isdir(round_dir))
+                os.makedirs(os.path.join(round_dir, "renders"), exist_ok=True)
+                with open(os.path.join(round_dir, "renders", "front.png"), "wb") as handle:
+                    handle.write(b"png bytes")
+                with open(os.path.join(round_dir, "report.json"), "w", encoding="utf-8") as handle:
+                    json.dump(_report(checks={"has_mesh": True, "watertight": False}), handle)
+                with open(os.path.join(round_dir, "history.json"), "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"round": calls["rounds"]}))
+                return _report(checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True},
+                               warnings=[f"round {calls['rounds']}"])
+
+            def fake_fix(script_text, report, target_size):
+                calls["fixes"] += 1
+                return script_text + "\n# fix\n", f"fixed {calls['fixes']}"
+
+            argv = [
+                "loop.py", script, "--out", out, "--fixer", "rules",
+                "--max-rounds", "3", "--keep-rounds", "2", "--json",
+            ]
+            with mock.patch.object(loop, "run_round", side_effect=fake_round), \
+                    mock.patch.object(loop, "rule_fix", side_effect=fake_fix), \
+                    mock.patch.object(loop, "pick_fixer", return_value=("rules", None)), \
+                    mock.patch.object(loop.sys, "argv", argv), \
+                    mock.patch.dict(os.environ, {
+                        "BLENDER_AI_LLM_URL": "", "BLENDER_AI_LLM_MODEL": "",
+                        "BLENDER_AI_VISION_MODEL": "", "BLENDER_AI_VISION_URL": "",
+                    }, clear=False), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = loop.main()
+            self.assertEqual(code, 1)
+            self.assertEqual(calls["rounds"], 3)
+            self.assertFalse(os.path.exists(stale))
+            self.assertFalse(os.path.exists(os.path.join(out, "round_1")))
+            for index in (2, 3):
+                path = os.path.join(out, f"round_{index}")
+                self.assertTrue(os.path.isfile(os.path.join(path, "renders", "front.png")))
+                self.assertTrue(os.path.isfile(os.path.join(path, "report.json")))
+                self.assertTrue(os.path.isfile(os.path.join(path, "history.json")))
+            self.assertTrue(os.path.isfile(os.path.join(out, "history.json")))
+            self.assertTrue(os.path.isfile(os.path.join(out, "final.py")))
+            self.assertTrue(os.path.isfile(os.path.join(out, "current.py")))
+
+
 class LoopJsonAndArtifactTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -518,6 +610,18 @@ class LoopJsonAndArtifactTests(unittest.TestCase):
         self.assertIn("--fixer llm needs", summary["error"])
         self.assertEqual(calls["n"], 0)
         self.assertNotIn("FAIL:", out)
+
+    def test_json_keep_rounds_validation_error_is_clean_json(self):
+        for flag in ("--keep-rounds", "--keep"):
+            with self.subTest(flag=flag):
+                code, out, _, calls = self._run(
+                    [_report()], extra=("--json", flag, "0"),
+                )
+                self.assertEqual(code, 1)
+                summary = json.loads(out)
+                self.assertEqual(summary["failed"], ["config"])
+                self.assertIn("--keep-rounds", summary["error"])
+                self.assertEqual(calls["n"], 0)
 
     def test_json_missing_start_script_is_clean_json(self):
         missing = os.path.join(self.tmp.name, "missing.py")
