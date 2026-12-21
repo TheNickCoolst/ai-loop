@@ -3,6 +3,7 @@
 
   python3 ai-loop/loop.py ai-loop/example_open_plate.py
   python3 ai-loop/loop.py my_model.py --max-rounds 6 --fixer rules
+  python3 ai-loop/loop.py my_model.py --json
   BLENDER_AI_LLM_URL=http://localhost:11434/v1 BLENDER_AI_LLM_MODEL=qwen2.5-coder \\
       python3 ai-loop/loop.py my_model.py --fixer llm
 
@@ -28,11 +29,13 @@ fixer has no fix, or when --max-rounds is reached.
 --diagnose-only is a fast pre-flight check: one Blender run, no fixer, no LLM
 and no vision judge. It prints one compact JSON with the checks build,
 on_ground, upright, connected and overlaps, and exits 0 (pass) or 1 (fail).
+--json prints one clean JSON summary on stdout; progress lines go to stderr.
 Output: ai-loop/out/<script name>-loop/
   round_1/ ... round_N/   build.py, report.json, renders/, scene.blend
   final.py                the last script that passed all checks (or the last try)
   history.json            one entry per round
-Exit code 0: a round passed all checks. Exit code 1: stopped without success.
+Exit code 0: a round passed all checks and the artifacts were written.
+Exit code 1: stopped without success, or a report/history/final write failed.
 
 Helper modules (re-exported here for existing callers):
   rules_fixer.py      deterministic rules fixer and its state block
@@ -79,6 +82,62 @@ def validate_args(args):
     """Reject out-of-range CLI values with a clear message."""
     cli_util.require_positive(args, ("max_rounds", "timeout", "res", "samples", "target_size"))
     cli_util.require_range(args, "min_score", 1, 10)
+
+
+def read_text_file(path):
+    """Read a UTF-8 start script. Returns (text, None) or (None, error message)."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read(), None
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"cannot read start script {path}: {exc}"
+
+
+def write_text_file(path, text):
+    """Write a UTF-8 text file. Returns an error message, or None on success."""
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    except OSError as exc:
+        return f"could not write {path}: {exc}"
+    return None
+
+
+def write_json_file(path, data):
+    """Write indented JSON. Returns an error message, or None on success."""
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+    except (OSError, TypeError, ValueError) as exc:
+        return f"could not write {path}: {exc}"
+    return None
+
+
+def json_summary(*, script, out_dir, fixer=None, judge_model=None, passed_flag=False,
+                 stop_reason="", rounds=(), checks=None, warnings=None, final_path=None,
+                 history_path=None, failed=(), error=None):
+    """Build the clean JSON summary printed by --json."""
+    failed = list(failed or [])
+    ok = bool(passed_flag) and error is None
+    count = len(rounds) if isinstance(rounds, (list, tuple)) else 0
+    return {
+        "stage": "loop",
+        "script": script,
+        "out_dir": out_dir,
+        "fixer": fixer,
+        "judge_model": judge_model or None,
+        "ok": ok,
+        "passed": bool(passed_flag),
+        "stop_reason": stop_reason,
+        "rounds": count,
+        "failed": failed,
+        "checks": checks if isinstance(checks, dict) else {},
+        "warnings": warnings if isinstance(warnings, list) else [],
+        "final_script": final_path,
+        "history": history_path,
+        "error": error,
+        "message": "PASS" if ok else (error or stop_reason or "FAIL"),
+    }
 
 
 def llm_fix(script_text, report, cfg, task="", history=None):
@@ -128,9 +187,25 @@ def diagnose_only(args, start_script):
     stem = os.path.splitext(os.path.basename(start_script))[0]
     out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", stem + "-preflight")
     round_dir = os.path.join(out_dir, "preflight")
-    os.makedirs(round_dir, exist_ok=True)
     round_script = os.path.join(round_dir, "build.py")
-    shutil.copyfile(start_script, round_script)
+    try:
+        os.makedirs(round_dir, exist_ok=True)
+        shutil.copyfile(start_script, round_script)
+    except OSError as exc:
+        summary = {
+            "stage": "preflight",
+            "ok": False,
+            "checks": {},
+            "failed": ["build"],
+            "layout": {},
+            "warnings": [],
+            "error": f"cannot prepare preflight: {exc}",
+            "dimensions": [],
+            "script": start_script,
+            "out_dir": out_dir,
+        }
+        print(json.dumps(summary, indent=2), flush=True)
+        return 1
     report = run_round(round_script, round_dir, args)
     summary = geometry_diag.preflight_report(report)
     summary["script"] = start_script
@@ -147,7 +222,11 @@ def run_round(script_path, round_dir, args):
         "--samples", str(args.samples),
         "--timeout", str(args.timeout),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    except OSError as exc:
+        return {"ok": False, "error": f"could not start run.py: {exc}",
+                "checks": {}, "warnings": [], "objects": [], "renders": []}
     report_path = os.path.join(round_dir, "report.json")
     report = None
     if os.path.exists(report_path):
@@ -156,6 +235,8 @@ def run_round(script_path, round_dir, args):
                 report = json.load(handle)
         except (OSError, ValueError):
             report = None
+    if not isinstance(report, dict):
+        report = None
     if report is None:
         tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
         return {"ok": False, "error": "Blender run failed without a report:\n" + tail,
@@ -183,52 +264,118 @@ def main():
     parser.add_argument("--min-score", type=int, default=7, help="vision judge score needed to pass (default 7)")
     parser.add_argument("--diagnose-only", action="store_true",
                         help="pre-flight check only: one Blender run, compact JSON, no fixer, no LLM, no vision judge")
+    parser.add_argument("--json", action="store_true",
+                        help="print one clean JSON summary on stdout; progress lines go to stderr")
     args = parser.parse_args()
     validate_args(args)
 
     start_script = os.path.abspath(args.script)
+    stem = os.path.splitext(os.path.basename(start_script))[0]
+    out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", stem + "-loop")
+    progress_stream = sys.stderr if args.json else sys.stdout
+
+    def say(message):
+        print(message, file=progress_stream, flush=True)
+
+    def fail(message, failed=(), *, fixer=None, judge_model=None, stop_reason="",
+             rounds=(), final_path=None, history_path=None, passed_ok=False):
+        if args.json:
+            print(json.dumps(json_summary(
+                script=start_script, out_dir=out_dir, fixer=fixer, judge_model=judge_model,
+                passed_flag=passed_ok, stop_reason=stop_reason, rounds=rounds,
+                final_path=final_path, history_path=history_path, failed=failed, error=message,
+            ), indent=2))
+        else:
+            print(f"FAIL: {message}", flush=True)
+        return 1
+
     if not os.path.exists(start_script):
-        raise SystemExit(f"build script not found: {start_script}")
+        message = f"build script not found: {start_script}"
+        if args.json:
+            return fail(message, ["input"])
+        raise SystemExit(message)
     if args.diagnose_only:
         return diagnose_only(args, start_script)
-    fixer_name, llm_cfg = pick_fixer(args)
+    try:
+        fixer_name, llm_cfg = pick_fixer(args)
+    except SystemExit as exc:
+        if args.json:
+            return fail(str(exc), ["config"])
+        raise
 
     judge_model = args.judge_model or os.environ.get("BLENDER_AI_VISION_MODEL", "")
     judge_url = args.judge_url or os.environ.get("BLENDER_AI_VISION_URL", "")
     if judge_model and not judge_url and llm_cfg:
         judge_url = llm_cfg["url"]
     if judge_model and not judge_url:
-        raise SystemExit("--judge-model needs --judge-url or BLENDER_AI_VISION_URL (or --llm-url).")
+        message = "--judge-model needs --judge-url or BLENDER_AI_VISION_URL (or --llm-url)."
+        if args.json:
+            return fail(message, ["config"], fixer=fixer_name, judge_model=judge_model)
+        raise SystemExit(message)
     judge_key = args.judge_key or os.environ.get("BLENDER_AI_VISION_KEY", "") or (llm_cfg or {}).get("key", "")
     judge_enabled = bool(judge_model)
     if judge_enabled and not args.task:
-        raise SystemExit("The vision judge needs a task description: pass --task \"...\".")
+        message = "The vision judge needs a task description: pass --task \"...\"."
+        if args.json:
+            return fail(message, ["config"], fixer=fixer_name, judge_model=judge_model)
+        raise SystemExit(message)
 
-    stem = os.path.splitext(os.path.basename(start_script))[0]
-    out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", stem + "-loop")
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        message = f"cannot create output folder {out_dir}: {exc}"
+        if args.json:
+            return fail(message, ["output"], fixer=fixer_name, judge_model=judge_model)
+        raise SystemExit(message) from exc
 
-    with open(start_script, encoding="utf-8") as handle:
-        current_text = handle.read()
+    history_path = os.path.join(out_dir, "history.json")
+    final_path = os.path.join(out_dir, "final.py")
+    for stale_path in (history_path, final_path):
+        try:
+            if os.path.exists(stale_path):
+                os.remove(stale_path)
+        except OSError as exc:
+            message = f"cannot replace {stale_path}: {exc}"
+            if args.json:
+                return fail(message, ["output"], fixer=fixer_name, judge_model=judge_model)
+            raise SystemExit(message) from exc
+
+    current_text, read_error = read_text_file(start_script)
+    if read_error:
+        return fail(read_error, ["input"], fixer=fixer_name, judge_model=judge_model)
     fixed_path = os.path.join(out_dir, "current.py")
-    with open(fixed_path, "w", encoding="utf-8") as handle:
-        handle.write(current_text)
+    write_error = write_text_file(fixed_path, current_text)
+    if write_error:
+        return fail(write_error, ["output"], fixer=fixer_name, judge_model=judge_model)
 
     history = []
     attempt_log = []
     last_sig = None
     ok = False
     stop_reason = "maximum rounds reached"
+    last_report = None
+    last_checks_ok = False
+    last_judge_ok = True
 
     for round_index in range(1, args.max_rounds + 1):
         round_dir = os.path.join(out_dir, f"round_{round_index}")
-        os.makedirs(round_dir, exist_ok=True)
+        try:
+            os.makedirs(round_dir, exist_ok=True)
+        except OSError as exc:
+            return fail(f"cannot create folder {round_dir}: {exc}", ["output"],
+                        fixer=fixer_name, judge_model=judge_model, stop_reason=stop_reason,
+                        rounds=history, final_path=final_path, history_path=history_path)
         round_script = os.path.join(round_dir, "build.py")
-        with open(round_script, "w", encoding="utf-8") as handle:
-            handle.write(current_text)
+        write_error = write_text_file(round_script, current_text)
+        if write_error:
+            return fail(write_error, ["output"], fixer=fixer_name, judge_model=judge_model,
+                        stop_reason=stop_reason, rounds=history,
+                        final_path=final_path, history_path=history_path)
 
         report = run_round(round_script, round_dir, args)
+        last_report = report
         checks_ok = passed(report)
+        last_checks_ok = checks_ok
         entry = {
             "round": round_index,
             "passed": False,
@@ -251,27 +398,38 @@ def main():
             )
             entry["judge"] = verdict
             if not verdict.get("error"):
-                judge_ok = bool(verdict.get("matches")) and int(verdict.get("score") or 0) >= args.min_score
-            with open(os.path.join(round_dir, "judge.json"), "w", encoding="utf-8") as handle:
-                json.dump(verdict, handle, indent=2)
+                try:
+                    score = int(verdict.get("score") or 0)
+                except (TypeError, ValueError):
+                    score = 0
+                judge_ok = bool(verdict.get("matches")) and score >= args.min_score
+            judge_write_error = write_json_file(os.path.join(round_dir, "judge.json"), verdict)
+            if judge_write_error:
+                return fail(judge_write_error, ["output"], fixer=fixer_name, judge_model=judge_model,
+                            stop_reason=stop_reason, rounds=history,
+                            final_path=final_path, history_path=history_path)
+        last_judge_ok = judge_ok
         round_ok = checks_ok and judge_ok
         entry["passed"] = round_ok
 
         if round_ok:
-            print_round(round_index, args.max_rounds, report, verdict=verdict, judge_ok=judge_ok)
+            print_round(round_index, args.max_rounds, report, verdict=verdict, judge_ok=judge_ok,
+                        stream=progress_stream)
             ok = True
             stop_reason = "all checks passed" + (" and the vision judge agrees" if verdict and not verdict.get("error") else "")
             history.append(entry)
             break
 
         if round_index == args.max_rounds:
-            print_round(round_index, args.max_rounds, report, verdict=verdict, judge_ok=judge_ok)
+            print_round(round_index, args.max_rounds, report, verdict=verdict, judge_ok=judge_ok,
+                        stream=progress_stream)
             history.append(entry)
             break
 
         if checks_ok and not judge_ok and fixer_name == "rules":
             stop_reason = "the vision judge says the shape does not match; the rules fixer cannot change the shape"
-            print_round(round_index, args.max_rounds, report, fix_reason=stop_reason, verdict=verdict, judge_ok=judge_ok)
+            print_round(round_index, args.max_rounds, report, fix_reason=stop_reason, verdict=verdict,
+                        judge_ok=judge_ok, stream=progress_stream)
             entry["stop"] = stop_reason
             history.append(entry)
             break
@@ -279,14 +437,16 @@ def main():
         current_sig = signature(report)
         if fixer_name == "rules" and current_sig == last_sig:
             stop_reason = "no progress since the last round"
-            print_round(round_index, args.max_rounds, report, fix_reason=stop_reason, verdict=verdict, judge_ok=judge_ok)
+            print_round(round_index, args.max_rounds, report, fix_reason=stop_reason, verdict=verdict,
+                        judge_ok=judge_ok, stream=progress_stream)
             entry["stop"] = stop_reason
             history.append(entry)
             break
         last_sig = current_sig
 
         if report.get("error"):
-            last_line = report["error"].strip().splitlines()[-1] if report["error"].strip() else "error"
+            error_text = str(report["error"]).strip()
+            last_line = error_text.splitlines()[-1] if error_text else "error"
             attempt_log.append(f"Round {round_index}: the script raised {last_line}")
         elif checks_ok and not judge_ok:
             attempt_log.append(
@@ -295,16 +455,16 @@ def main():
                 f"Fix: {verdict.get('fix') or 'none'}"
             )
         else:
-            failed = [k for k, v in report.get("checks", {}).items() if not v]
+            failed_checks = [k for k, v in report.get("checks", {}).items() if not v]
             layout = report.get("layout") or {}
             layout_note = ""
-            if layout:
+            if isinstance(layout, dict) and layout:
                 layout_note = (
                     f"; z_min={layout.get('z_min')} m, z_max={layout.get('z_max')} m, "
                     f"overlapping part pairs={len(layout.get('overlaps') or [])}"
                 )
             attempt_log.append(
-                f"Round {round_index}: failed checks {', '.join(failed) or 'none'}{layout_note}; "
+                f"Round {round_index}: failed checks {', '.join(failed_checks) or 'none'}{layout_note}; "
                 + "; ".join(report.get("warnings", []))
             )
 
@@ -317,33 +477,69 @@ def main():
 
         if new_text is None:
             stop_reason = fix_desc
-            print_round(round_index, args.max_rounds, report, fix_reason=stop_reason, verdict=verdict, judge_ok=judge_ok)
+            print_round(round_index, args.max_rounds, report, fix_reason=stop_reason, verdict=verdict,
+                        judge_ok=judge_ok, stream=progress_stream)
             entry["stop"] = stop_reason
             history.append(entry)
             break
 
-        print_round(round_index, args.max_rounds, report, fix_desc=fix_desc, verdict=verdict, judge_ok=judge_ok)
+        print_round(round_index, args.max_rounds, report, fix_desc=fix_desc, verdict=verdict,
+                    judge_ok=judge_ok, stream=progress_stream)
         entry["fix"] = fix_desc
         history.append(entry)
         current_text = new_text
-        with open(fixed_path, "w", encoding="utf-8") as handle:
-            handle.write(current_text)
+        write_error = write_text_file(fixed_path, current_text)
+        if write_error:
+            return fail(write_error, ["output"], fixer=fixer_name, judge_model=judge_model,
+                        stop_reason=stop_reason, rounds=history,
+                        final_path=final_path, history_path=history_path)
 
-    final_path = os.path.join(out_dir, "final.py")
-    shutil.copyfile(fixed_path, final_path)
-    with open(os.path.join(out_dir, "history.json"), "w", encoding="utf-8") as handle:
-        json.dump({"fixer": fixer_name, "judge_model": judge_model or None,
-                   "min_score": args.min_score, "task": args.task or None,
-                   "start": start_script, "passed": ok,
-                   "stop_reason": stop_reason, "rounds": history}, handle, indent=2)
+    history_payload = {
+        "fixer": fixer_name, "judge_model": judge_model or None,
+        "min_score": args.min_score, "task": args.task or None,
+        "start": start_script, "passed": ok,
+        "stop_reason": stop_reason, "rounds": history,
+    }
+    artifact_errors = []
+    error = write_text_file(final_path, current_text)
+    if error:
+        artifact_errors.append(error)
+    error = write_json_file(history_path, history_payload)
+    if error:
+        artifact_errors.append(error)
+    artifact_error = "; ".join(artifact_errors) if artifact_errors else None
+    result_ok = ok and artifact_error is None
 
-    print(f"Fixer: {fixer_name}")
+    last_checks = last_report.get("checks") if isinstance(last_report, dict) and isinstance(last_report.get("checks"), dict) else {}
+    last_warnings = last_report.get("warnings") if isinstance(last_report, dict) and isinstance(last_report.get("warnings"), list) else []
+    failed = []
+    if not ok or artifact_error:
+        if isinstance(last_report, dict) and last_report.get("error") and not last_checks:
+            failed = ["build"]
+        else:
+            failed = [name for name, value in last_checks.items() if not value]
+        if last_checks_ok and not last_judge_ok and "judge" not in failed:
+            failed.append("judge")
+        if artifact_error and "output" not in failed:
+            failed.append("output")
+
+    say(f"Fixer: {fixer_name}")
     if judge_enabled:
-        print(f"Judge: {judge_model} (pass score >= {args.min_score})")
-    print(f"Result: {'PASS' if ok else 'FAIL'} ({stop_reason})")
-    print(f"Final script: {final_path}")
-    print(f"History: {os.path.join(out_dir, 'history.json')}")
-    return 0 if ok else 1
+        say(f"Judge: {judge_model} (pass score >= {args.min_score})")
+    say(f"Result: {'PASS' if result_ok else 'FAIL'} ({stop_reason})")
+    say(f"Final script: {final_path}")
+    say(f"History: {history_path}")
+    if artifact_error:
+        say(f"FAIL: {artifact_error}")
+    summary = json_summary(
+        script=start_script, out_dir=out_dir, fixer=fixer_name, judge_model=judge_model,
+        passed_flag=ok, stop_reason=stop_reason, rounds=history, checks=last_checks,
+        warnings=last_warnings, final_path=final_path, history_path=history_path,
+        failed=failed, error=artifact_error,
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    return 0 if summary["ok"] else 1
 
 
 if __name__ == "__main__":

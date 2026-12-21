@@ -1,12 +1,14 @@
 """Offline unit tests for ai-loop (no Blender needed)."""
 
 import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -176,6 +178,100 @@ class RuleFixTests(unittest.TestCase):
         self.assertEqual(state["moves"], [[["Top"], [0.0, 0.0, -0.25]]])
 
 
+class HardenedRulesFixerTests(unittest.TestCase):
+    def test_corrupt_state_json_is_ignored(self):
+        broken = SCRIPT + "\n" + loop.RULE_BEGIN + "\n" + loop.RULE_STATE_PREFIX + "{not json\n" + loop.RULE_END + "\n"
+        self.assertEqual(loop.read_rule_state(broken), {})
+        open_report = _report(checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True})
+        new_text, desc = loop.rule_fix(broken, open_report, 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("SOLIDIFY", new_text)
+        self.assertIn("Solidify", desc)
+
+    def test_malformed_state_fields_are_sanitized(self):
+        state_line = json.dumps({
+            "cleanup": "yes", "solidify": True, "scale": False, "ground": 1,
+            "target_size": "not-a-number", "moves": "oops",
+        })
+        text = SCRIPT + "\n" + loop.RULE_BEGIN + "\n" + loop.RULE_STATE_PREFIX + state_line + "\n" + loop.RULE_END + "\n"
+        state = loop.read_rule_state(text)
+        self.assertFalse(state["cleanup"])
+        self.assertTrue(state["solidify"])
+        self.assertFalse(state["scale"])
+        self.assertFalse(state["ground"])
+        self.assertNotIn("target_size", state)
+        self.assertNotIn("moves", state)
+        self.assertEqual(loop.read_rule_state(None), {})
+        self.assertEqual(loop.read_rule_state(123), {})
+        non_dict = SCRIPT + "\n" + loop.RULE_BEGIN + "\n" + loop.RULE_STATE_PREFIX + "[]\n" + loop.RULE_END + "\n"
+        self.assertEqual(loop.read_rule_state(non_dict), {})
+        open_report = _report(checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True})
+        new_text, _ = loop.rule_fix(text, open_report, 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("SOLIDIFY", new_text)
+
+    def test_merge_floating_moves_ignores_bad_entries(self):
+        merged = loop.merge_floating_moves("not a list", [
+            {"objects": ["Top"], "delta": [0.0, 0.0, -0.2]},
+            {"objects": ["Top"], "delta": {"x": 1}},
+            {"objects": ["Top"], "delta": [float("nan"), 0.0, 0.0]},
+            {"objects": 123, "delta": [1.0, 0.0, 0.0]},
+            {"objects": ["Bad"], "delta": "abc"},
+            None,
+            "junk",
+        ])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["objects"], ["Top"])
+        self.assertEqual(merged[0]["delta"], [0.0, 0.0, -0.2])
+
+    def test_floating_obj_moves_survives_malformed_report(self):
+        report = {
+            "objects": ["Top"],
+            "loose_parts": "not-an-int",
+            "layout": {
+                "floating_parts": [
+                    None,
+                    {"parts": 5, "gap_vector": "bad"},
+                    {"parts": ["Top.0"], "gap_vector": [0.0, 0.0, "x"], "move": "move"},
+                ],
+                "shells": [None, {"name": "Top.0"}, "junk"],
+            },
+        }
+        self.assertEqual(loop.floating_obj_moves(report), [])
+        self.assertEqual(loop.floating_obj_moves({"layout": []}), [])
+        self.assertEqual(loop.floating_obj_moves(None), [])
+
+    def test_rule_fix_survives_malformed_report_fields(self):
+        report = _report(
+            checks=None, dimensions=["bad", None], degenerate_faces="x",
+            layout="no-layout",
+        )
+        new_text, desc = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("SOLIDIFY", new_text)
+        self.assertIn("Solidify", desc)
+
+
+class PrintRoundStreamTests(unittest.TestCase):
+    def test_stream_redirects_output(self):
+        buf = io.StringIO()
+        with redirect_stdout(io.StringIO()) as out:
+            loop.print_round(1, 1, _report(), stream=buf)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("Round 1/1: PASS", buf.getvalue())
+
+    def test_malformed_report_does_not_crash(self):
+        buf = io.StringIO()
+        loop.print_round(1, 1, {
+            "ok": True, "checks": None, "dimensions": ["x"],
+            "layout": {"z_min": "bad", "overlaps": "no", "floating_parts": ["bad"]},
+            "warnings": "not a list", "error": 123,
+        }, stream=buf)
+        text = buf.getvalue()
+        self.assertIn("Round 1/1", text)
+        self.assertIn("0.00x0.00x0.00m", text)
+
+
 class EvaluatorTests(unittest.TestCase):
     def test_passed_requires_ok_and_all_checks(self):
         self.assertTrue(loop.passed(_report()))
@@ -274,6 +370,254 @@ class LoopIntegrationTests(unittest.TestCase):
         self.assertEqual(len(history["rounds"]), 2)
         self.assertEqual(history["stop_reason"], "maximum rounds reached")
         self.assertIsNone(history["rounds"][1]["fix"])
+
+
+class LoopJsonAndArtifactTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.script = os.path.join(self.tmp.name, "model.py")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(SCRIPT)
+        self.out = os.path.join(self.tmp.name, "out")
+
+    def _run(self, reports, *, extra=(), fixer="rules", script=None, max_rounds=None,
+             patch_pick=True, write_text=None, write_json=None):
+        calls = {"n": 0}
+
+        def fake_round(script_path, round_dir, args):
+            index = min(calls["n"], len(reports) - 1)
+            calls["n"] += 1
+            item = reports[index]
+            return item() if callable(item) else item
+
+        argv = [
+            "loop.py", script or self.script, "--out", self.out,
+            "--max-rounds", str(max_rounds if max_rounds is not None else len(reports) + 1),
+            "--fixer", fixer, *extra,
+        ]
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(loop, "run_round", side_effect=fake_round))
+            stack.enter_context(mock.patch.object(loop.sys, "argv", argv))
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "BLENDER_AI_LLM_URL": "", "BLENDER_AI_LLM_MODEL": "",
+                "BLENDER_AI_VISION_MODEL": "", "BLENDER_AI_VISION_URL": "",
+            }, clear=False))
+            if patch_pick:
+                stack.enter_context(mock.patch.object(loop, "pick_fixer", return_value=(fixer, None)))
+            if write_text is not None:
+                stack.enter_context(mock.patch.object(loop, "write_text_file", side_effect=write_text))
+            if write_json is not None:
+                stack.enter_context(mock.patch.object(loop, "write_json_file", side_effect=write_json))
+            out = stack.enter_context(redirect_stdout(io.StringIO()))
+            err = stack.enter_context(redirect_stderr(io.StringIO()))
+            try:
+                code = loop.main()
+            except SystemExit as exc:
+                code = exc
+        return code, out.getvalue(), err.getvalue(), calls
+
+    def test_json_success_prints_only_clean_json(self):
+        code, out, err, _ = self._run([_report()], extra=("--json",))
+        self.assertEqual(code, 0)
+        summary = json.loads(out)
+        self.assertEqual(summary["stage"], "loop")
+        self.assertTrue(summary["ok"])
+        self.assertTrue(summary["passed"])
+        self.assertEqual(summary["fixer"], "rules")
+        self.assertIsNone(summary["judge_model"])
+        self.assertEqual(summary["stop_reason"], "all checks passed")
+        self.assertEqual(summary["rounds"], 1)
+        self.assertEqual(summary["failed"], [])
+        self.assertIsNone(summary["error"])
+        self.assertEqual(summary["message"], "PASS")
+        self.assertEqual(summary["script"], self.script)
+        self.assertEqual(summary["out_dir"], self.out)
+        self.assertEqual(summary["final_script"], os.path.join(self.out, "final.py"))
+        self.assertEqual(summary["history"], os.path.join(self.out, "history.json"))
+        self.assertNotIn("Round 1/", out)
+        self.assertNotIn("Fixer:", out)
+        self.assertIn("Round 1/", err)
+        self.assertIn("Fixer: rules", err)
+        self.assertIn("Result: PASS", err)
+        with open(os.path.join(self.out, "final.py"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), SCRIPT)
+        with open(os.path.join(self.out, "history.json"), encoding="utf-8") as handle:
+            self.assertTrue(json.load(handle)["passed"])
+
+    def test_json_failed_round_is_clean_json_with_failed_checks(self):
+        open_report = _report(checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True})
+        code, out, err, _ = self._run([open_report], extra=("--json",), max_rounds=1)
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertFalse(summary["passed"])
+        self.assertEqual(summary["failed"], ["watertight"])
+        self.assertEqual(summary["stop_reason"], "maximum rounds reached")
+        self.assertFalse(summary["checks"]["watertight"])
+        self.assertNotIn("FAIL:", out)
+        self.assertIn("Round 1/1: FAIL (watertight)", err)
+
+    def test_json_build_error_lists_build_as_failed(self):
+        report = _report(error="Traceback (most recent call last):\nRuntimeError", checks={})
+        code, out, _, _ = self._run([report], extra=("--json",), max_rounds=1)
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["build"])
+        self.assertEqual(summary["rounds"], 1)
+
+    def test_json_llm_config_error_is_clean_json(self):
+        code, out, _, calls = self._run(
+            [_report()], extra=("--json",), fixer="llm", patch_pick=False,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["config"])
+        self.assertIn("--fixer llm needs", summary["error"])
+        self.assertEqual(calls["n"], 0)
+        self.assertNotIn("FAIL:", out)
+
+    def test_json_missing_start_script_is_clean_json(self):
+        missing = os.path.join(self.tmp.name, "missing.py")
+        code, out, _, calls = self._run(
+            [_report()], extra=("--json",), script=missing,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["input"])
+        self.assertIn("build script not found", summary["error"])
+        self.assertEqual(summary["out_dir"], self.out)
+        self.assertEqual(calls["n"], 0)
+
+    def test_unreadable_start_script_reports_clean_error(self):
+        bad = os.path.join(self.tmp.name, "bad.py")
+        with open(bad, "wb") as handle:
+            handle.write(b"\xff\xfe not utf8")
+        code, out, err, calls = self._run([_report()], script=bad)
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: cannot read start script", out)
+        self.assertIn("bad.py", out)
+        self.assertNotIn("Traceback", out + err)
+        self.assertEqual(calls["n"], 0)
+        code, out, _, calls = self._run([_report()], script=bad, extra=("--json",))
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["input"])
+        self.assertIn("cannot read start script", summary["error"])
+        self.assertNotIn("FAIL:", out)
+
+    def test_json_out_folder_error_is_clean_json(self):
+        with open(self.out, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        code, out, _, calls = self._run([_report()], extra=("--json",))
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("cannot create output folder", summary["error"])
+        self.assertEqual(calls["n"], 0)
+
+    def test_json_judge_config_error_is_clean_json(self):
+        code, out, _, calls = self._run(
+            [_report()], extra=("--json", "--judge-model", "vision"), fixer="rules",
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["config"])
+        self.assertIn("--judge-model needs", summary["error"])
+        self.assertEqual(summary["judge_model"], "vision")
+        self.assertEqual(calls["n"], 0)
+
+    def test_corrupt_existing_history_json_is_replaced(self):
+        os.makedirs(self.out)
+        with open(os.path.join(self.out, "history.json"), "wb") as handle:
+            handle.write(b"\xff\xfe {broken")
+        with open(os.path.join(self.out, "final.py"), "w", encoding="utf-8") as handle:
+            handle.write("stale")
+        code, out, _, _ = self._run([_report()], extra=("--json",))
+        self.assertEqual(code, 0)
+        summary = json.loads(out)
+        self.assertTrue(summary["ok"])
+        with open(os.path.join(self.out, "history.json"), encoding="utf-8") as handle:
+            history = json.load(handle)
+        self.assertTrue(history["passed"])
+        self.assertEqual(len(history["rounds"]), 1)
+        with open(os.path.join(self.out, "final.py"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), SCRIPT)
+
+    def test_history_json_as_directory_reports_error(self):
+        os.makedirs(os.path.join(self.out, "history.json"))
+        code, out, _, calls = self._run([_report()], extra=("--json",))
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("cannot replace", summary["error"])
+        self.assertIn("history.json", summary["error"])
+        self.assertEqual(calls["n"], 0)
+
+    def test_final_py_write_error_is_reported(self):
+        real_write = loop.write_text_file
+
+        def fail_final(path, text):
+            if os.path.basename(str(path)) == "final.py":
+                return f"could not write {path}: disk full"
+            return real_write(path, text)
+
+        code, out, err, _ = self._run([_report()], extra=("--json",), write_text=fail_final)
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertTrue(summary["passed"])
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("final.py", summary["error"])
+        self.assertIn("disk full", summary["error"])
+        self.assertIn("FAIL: could not write", err)
+        self.assertNotIn("FAIL:", out)
+        with open(os.path.join(self.out, "history.json"), encoding="utf-8") as handle:
+            self.assertTrue(json.load(handle)["passed"])
+
+    def test_history_json_write_error_is_reported(self):
+        real_write = loop.write_json_file
+
+        def fail_history(path, data):
+            if os.path.basename(str(path)) == "history.json":
+                return f"could not write {path}: disk full"
+            return real_write(path, data)
+
+        code, out, err, _ = self._run([_report()], extra=("--json",), write_json=fail_history)
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertTrue(summary["passed"])
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("history.json", summary["error"])
+        self.assertIn("FAIL: could not write", err)
+        with open(os.path.join(self.out, "final.py"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), SCRIPT)
+
+    def test_current_py_write_error_is_clean_json(self):
+        os.makedirs(os.path.join(self.out, "current.py"))
+        code, out, _, calls = self._run([_report()], extra=("--json",))
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("current.py", summary["error"])
+        self.assertEqual(calls["n"], 0)
+
+    def test_run_round_handles_non_dict_report_and_subprocess_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "report.json"), "w", encoding="utf-8") as handle:
+                handle.write("[]")
+            fake = mock.Mock(stdout="", stderr="", returncode=0)
+            with mock.patch.object(loop.subprocess, "run", return_value=fake):
+                report = loop.run_round("build.py", tmp, mock.Mock(res=64, samples=2, timeout=10))
+            self.assertFalse(report["ok"])
+            self.assertIn("without a report", report["error"])
+            with mock.patch.object(loop.subprocess, "run", side_effect=OSError("no run.py")):
+                report = loop.run_round("build.py", tmp, mock.Mock(res=64, samples=2, timeout=10))
+            self.assertFalse(report["ok"])
+            self.assertIn("could not start run.py", report["error"])
 
 
 class _FakeHandler(BaseHTTPRequestHandler):
