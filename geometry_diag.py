@@ -41,31 +41,39 @@ def _bbox_value(vector, axis):
     return _finite(value)
 
 
+def _normalize_bounds(shell):
+    """Return finite, ordered (min, max) bounds from a shell, or None when malformed."""
+    if not isinstance(shell, dict):
+        return None
+    mn = shell.get("bbox_min")
+    mx = shell.get("bbox_max")
+    if not isinstance(mn, (list, tuple)) or not isinstance(mx, (list, tuple)):
+        return None
+    if len(mn) < 3 or len(mx) < 3:
+        return None
+    try:
+        mins = [float(value) for value in mn[:3]]
+        maxs = [float(value) for value in mx[:3]]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in mins + maxs):
+        return None
+    if any(mins[axis] > maxs[axis] for axis in range(3)):
+        return None
+    return mins, maxs
+
+
 def _normalize_shells(shells):
     """Return shells with finite, ordered bbox bounds; malformed entries are skipped."""
     normalized = []
     for index, shell in enumerate(shells or []):
-        if not isinstance(shell, dict):
-            continue
-        mn = shell.get("bbox_min")
-        mx = shell.get("bbox_max")
-        if not isinstance(mn, (list, tuple)) or not isinstance(mx, (list, tuple)):
-            continue
-        if len(mn) < 3 or len(mx) < 3:
-            continue
-        try:
-            mins = [float(value) for value in mn[:3]]
-            maxs = [float(value) for value in mx[:3]]
-        except (TypeError, ValueError):
-            continue
-        if not all(math.isfinite(value) for value in mins + maxs):
-            continue
-        if any(mins[axis] > maxs[axis] for axis in range(3)):
+        bounds = _normalize_bounds(shell)
+        if bounds is None:
             continue
         normalized.append({
             "name": str(shell.get("name", f"part{index}")),
-            "bbox_min": mins,
-            "bbox_max": maxs,
+            "bbox_min": bounds[0],
+            "bbox_max": bounds[1],
         })
     return normalized
 
@@ -102,28 +110,33 @@ def find_overlaps(shells, min_ratio=DEFAULT_MIN_OVERLAP_RATIO, limit=8):
     shells = _normalize_shells(shells)
     overlaps = []
     for i in range(len(shells)):
-        a = shells[i]
         for j in range(i + 1, len(shells)):
-            b = shells[j]
-            volume = overlap_volume(a["bbox_min"], a["bbox_max"], b["bbox_min"], b["bbox_max"])
-            if volume <= 0.0:
-                continue
-            vol_a = _bbox_volume(a["bbox_min"], a["bbox_max"])
-            vol_b = _bbox_volume(b["bbox_min"], b["bbox_max"])
-            smaller = min(vol_a, vol_b)
-            larger = max(vol_a, vol_b)
-            ratio = volume / smaller if smaller > 0.0 else 1.0
-            if ratio < min_ratio:
-                continue
-            overlaps.append({
-                "a": str(a.get("name", f"part{i}")),
-                "b": str(b.get("name", f"part{j}")),
-                "volume": _r(volume),
-                "ratio": _r(ratio, 3),
-                "size_ratio": _r(smaller / larger, 3) if larger > 0.0 else 1.0,
-            })
+            entry = _overlap_entry(shells[i], shells[j], min_ratio)
+            if entry is not None:
+                overlaps.append(entry)
     overlaps.sort(key=lambda item: item["volume"], reverse=True)
     return overlaps[:limit]
+
+
+def _overlap_entry(a, b, min_ratio):
+    """Build one overlap record for two normalized shells, or None if not significant."""
+    volume = overlap_volume(a["bbox_min"], a["bbox_max"], b["bbox_min"], b["bbox_max"])
+    if volume <= 0.0:
+        return None
+    vol_a = _bbox_volume(a["bbox_min"], a["bbox_max"])
+    vol_b = _bbox_volume(b["bbox_min"], b["bbox_max"])
+    smaller = min(vol_a, vol_b)
+    larger = max(vol_a, vol_b)
+    ratio = volume / smaller if smaller > 0.0 else 1.0
+    if ratio < min_ratio:
+        return None
+    return {
+        "a": a["name"],
+        "b": b["name"],
+        "volume": _r(volume),
+        "ratio": _r(ratio, 3),
+        "size_ratio": _r(smaller / larger, 3) if larger > 0.0 else 1.0,
+    }
 
 
 def _band_support(shells, z_low, z_high, xy_min, xy_max):
@@ -176,35 +189,47 @@ def diagnose_support(
     }
     if len(shells) < min_parts:
         return result
-    z_min = _bbox_value(bbox_min, 2)
-    z_max = _bbox_value(bbox_max, 2)
-    height = z_max - z_min
-    if height <= 0.0:
+    metrics = _support_band_metrics(shells, bbox_min, bbox_max, band_fraction)
+    if metrics is None:
         return result
-    xy_min = [_bbox_value(bbox_min, 0), _bbox_value(bbox_min, 1)]
-    xy_max = [_bbox_value(bbox_max, 0), _bbox_value(bbox_max, 1)]
-    footprint = max(0.0, xy_max[0] - xy_min[0]) * max(0.0, xy_max[1] - xy_min[1])
-    if footprint <= 0.0:
-        return result
-    band = height * float(band_fraction)
-    bottom_parts, bottom_area = _band_support(shells, z_min, z_min + band, xy_min, xy_max)
-    top_parts, top_area = _band_support(shells, z_max - band, z_max, xy_min, xy_max)
-    bottom_area = min(bottom_area, footprint)
-    top_area = min(top_area, footprint)
     inverted = (
-        bottom_area >= min_base_share * footprint
-        and bottom_area >= min_area_ratio * top_area
+        metrics["bottom_area"] >= min_base_share * metrics["footprint"]
+        and metrics["bottom_area"] >= min_area_ratio * metrics["top_area"]
     )
     result.update({
         "evaluated": True,
         "inverted_support": bool(inverted),
-        "bottom_parts": bottom_parts,
-        "bottom_area": _r(bottom_area),
-        "top_parts": top_parts,
-        "top_area": _r(top_area),
-        "footprint_area": _r(footprint),
+        "bottom_parts": metrics["bottom_parts"],
+        "bottom_area": _r(metrics["bottom_area"]),
+        "top_parts": metrics["top_parts"],
+        "top_area": _r(metrics["top_area"]),
+        "footprint_area": _r(metrics["footprint"]),
     })
     return result
+
+
+def _support_band_metrics(shells, bbox_min, bbox_max, band_fraction):
+    """Measure bottom and top band footprints; returns None for flat or empty footprints."""
+    z_min = _bbox_value(bbox_min, 2)
+    z_max = _bbox_value(bbox_max, 2)
+    height = z_max - z_min
+    if height <= 0.0:
+        return None
+    xy_min = [_bbox_value(bbox_min, 0), _bbox_value(bbox_min, 1)]
+    xy_max = [_bbox_value(bbox_max, 0), _bbox_value(bbox_max, 1)]
+    footprint = max(0.0, xy_max[0] - xy_min[0]) * max(0.0, xy_max[1] - xy_min[1])
+    if footprint <= 0.0:
+        return None
+    band = height * float(band_fraction)
+    bottom_parts, bottom_area = _band_support(shells, z_min, z_min + band, xy_min, xy_max)
+    top_parts, top_area = _band_support(shells, z_max - band, z_max, xy_min, xy_max)
+    return {
+        "bottom_parts": bottom_parts,
+        "bottom_area": min(bottom_area, footprint),
+        "top_parts": top_parts,
+        "top_area": min(top_area, footprint),
+        "footprint": footprint,
+    }
 
 
 def boxes_touch(a, b, tol):
@@ -252,6 +277,82 @@ def _move_phrase(name, direction, axis, gap, toward, vector):
     return f"move {name} closer to {toward} by " + ", ".join(steps)
 
 
+def _connected_groups(shells, tol):
+    """Group normalized shell indices that touch within tol (union-find)."""
+    count = len(shells)
+    parent = list(range(count))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(count):
+        for j in range(i + 1, count):
+            if boxes_touch(shells[i], shells[j], tol):
+                root_i, root_j = find(i), find(j)
+                if root_i != root_j:
+                    parent[root_j] = root_i
+    groups = {}
+    for i in range(count):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
+
+
+def _component_bounds(shells, indices):
+    return {
+        "bbox_min": [min(float(shells[i]["bbox_min"][axis]) for i in indices) for axis in range(3)],
+        "bbox_max": [max(float(shells[i]["bbox_max"][axis]) for i in indices) for axis in range(3)],
+    }
+
+
+def _closest_grounded(shells, comp, grounded_indices):
+    best = None
+    for other_index in grounded_indices:
+        other = shells[other_index]
+        vector = _gap_vector(comp, other)
+        distance = math.sqrt(sum(value * value for value in vector))
+        if best is None or distance < best[0] - 1e-9:
+            best = (distance, vector, str(other.get("name", f"part{other_index}")))
+    return best
+
+
+def _axis_description(vector, distance):
+    nonzero = [axis for axis in range(3) if abs(vector[axis]) > 1e-9]
+    axis = None
+    direction = None
+    gap = distance
+    if len(nonzero) == 1:
+        idx = nonzero[0]
+        axis = "xyz"[idx]
+        gap = abs(vector[idx])
+        sign = "+" if vector[idx] > 0.0 else "-"
+        if idx == 2:
+            direction = "down" if vector[idx] > 0.0 else "up"
+        else:
+            direction = ("-" if sign == "+" else "+") + axis
+    return axis, direction, gap
+
+
+def _floating_part(shells, indices, grounded_indices):
+    part_names = [str(shells[i].get("name", f"part{i}")) for i in indices]
+    name = ", ".join(part_names)
+    comp = _component_bounds(shells, indices)
+    distance, vector, toward = _closest_grounded(shells, comp, grounded_indices)
+    axis, direction, gap = _axis_description(vector, distance)
+    return {
+        "parts": part_names,
+        "name": name,
+        "toward": toward,
+        "gap": _r(gap),
+        "gap_vector": [_r(value) for value in vector],
+        "axis": axis,
+        "direction": direction,
+        "move": _move_phrase(name, direction, axis, gap, toward, vector),
+    }
+
+
 def diagnose_connectivity(shells, bbox_min, bbox_max, *, tolerance):
     """Connected-components check between parts via bounding-box contact.
 
@@ -270,38 +371,13 @@ def diagnose_connectivity(shells, bbox_min, bbox_max, *, tolerance):
         "grounded_components": 0,
         "floating_parts": [],
     }
-    count = len(shells)
-    if count == 0:
+    if not shells:
         return result
     tol = float(tolerance)
-    parent = list(range(count))
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    def union(i, j):
-        root_i, root_j = find(i), find(j)
-        if root_i != root_j:
-            parent[root_j] = root_i
-
-    for i in range(count):
-        for j in range(i + 1, count):
-            if boxes_touch(shells[i], shells[j], tol):
-                union(i, j)
-    groups = {}
-    for i in range(count):
-        groups.setdefault(find(i), []).append(i)
-
-    grounded_groups = []
-    floating_groups = []
-    for indices in groups.values():
-        if any(float(shells[i]["bbox_min"][2]) <= tol for i in indices):
-            grounded_groups.append(indices)
-        else:
-            floating_groups.append(indices)
+    groups = _connected_groups(shells, tol)
+    grounded_groups = [indices for indices in groups
+                       if any(float(shells[i]["bbox_min"][2]) <= tol for i in indices)]
+    floating_groups = [indices for indices in groups if indices not in grounded_groups]
     result["evaluated"] = True
     result["components"] = len(groups)
     result["grounded_components"] = len(grounded_groups)
@@ -309,45 +385,8 @@ def diagnose_connectivity(shells, bbox_min, bbox_max, *, tolerance):
         return result
 
     grounded_indices = [i for indices in grounded_groups for i in indices]
-    floating_parts = []
-    for indices in floating_groups:
-        part_names = [str(shells[i].get("name", f"part{i}")) for i in indices]
-        name = ", ".join(part_names)
-        comp_min = [min(float(shells[i]["bbox_min"][axis]) for i in indices) for axis in range(3)]
-        comp_max = [max(float(shells[i]["bbox_max"][axis]) for i in indices) for axis in range(3)]
-        comp = {"bbox_min": comp_min, "bbox_max": comp_max}
-        best = None
-        for other_index in grounded_indices:
-            other = shells[other_index]
-            vector = _gap_vector(comp, other)
-            distance = math.sqrt(sum(value * value for value in vector))
-            if best is None or distance < best[0] - 1e-9:
-                best = (distance, vector, str(other.get("name", f"part{other_index}")))
-        distance, vector, toward = best
-        nonzero = [axis for axis in range(3) if abs(vector[axis]) > 1e-9]
-        axis = None
-        direction = None
-        gap = distance
-        if len(nonzero) == 1:
-            idx = nonzero[0]
-            axis = "xyz"[idx]
-            gap = abs(vector[idx])
-            sign = "+" if vector[idx] > 0.0 else "-"
-            if idx == 2:
-                direction = "down" if vector[idx] > 0.0 else "up"
-            else:
-                direction = ("-" if sign == "+" else "+") + axis
-        move = _move_phrase(name, direction, axis, gap, toward, vector)
-        floating_parts.append({
-            "parts": part_names,
-            "name": name,
-            "toward": toward,
-            "gap": _r(gap),
-            "gap_vector": [_r(value) for value in vector],
-            "axis": axis,
-            "direction": direction,
-            "move": move,
-        })
+    floating_parts = [_floating_part(shells, indices, grounded_indices)
+                      for indices in floating_groups]
     floating_parts.sort(key=lambda item: item["gap"], reverse=True)
     result["floating_parts"] = floating_parts
     return result
@@ -390,29 +429,13 @@ def diagnose(
     shells = _normalize_shells(shells)
     if not shells:
         return _empty_layout(ground_tol)
-
-    safe_min = [_bbox_value(bbox_min, axis) for axis in range(3)]
-    safe_max = [_bbox_value(bbox_max, axis) for axis in range(3)]
-    for axis in range(3):
-        if safe_min[axis] > safe_max[axis]:
-            safe_min[axis], safe_max[axis] = safe_max[axis], safe_min[axis]
+    safe_min, safe_max = _safe_bbox(bbox_min, bbox_max)
     z_min = safe_min[2]
     z_max = safe_max[2]
     height = max(0.0, z_max - z_min)
     tolerance = max(float(ground_tol), height * float(ground_tol_ratio))
     below_ground = z_min < -tolerance
     floating = z_min > tolerance
-
-    listed = []
-    for index, shell in enumerate(shells[:max_shells]):
-        mn = [float(v) for v in shell["bbox_min"]]
-        mx = [float(v) for v in shell["bbox_max"]]
-        listed.append({
-            "name": str(shell.get("name", f"part{index}")),
-            "bbox_min": [_r(v) for v in mn],
-            "bbox_max": [_r(v) for v in mx],
-        })
-
     connectivity = diagnose_connectivity(shells, safe_min, safe_max, tolerance=tolerance)
     return {
         "z_min": _r(z_min),
@@ -427,8 +450,85 @@ def diagnose(
         "support": diagnose_support(shells, safe_min, safe_max),
         "connectivity": connectivity,
         "floating_parts": connectivity["floating_parts"],
-        "shells": listed,
+        "shells": _listed_shells(shells, max_shells),
     }
+
+
+def _safe_bbox(bbox_min, bbox_max):
+    safe_min = [_bbox_value(bbox_min, axis) for axis in range(3)]
+    safe_max = [_bbox_value(bbox_max, axis) for axis in range(3)]
+    for axis in range(3):
+        if safe_min[axis] > safe_max[axis]:
+            safe_min[axis], safe_max[axis] = safe_max[axis], safe_min[axis]
+    return safe_min, safe_max
+
+
+def _listed_shells(shells, max_shells):
+    listed = []
+    for index, shell in enumerate(shells[:max_shells]):
+        mn = [float(v) for v in shell["bbox_min"]]
+        mx = [float(v) for v in shell["bbox_max"]]
+        listed.append({
+            "name": str(shell.get("name", f"part{index}")),
+            "bbox_min": [_r(v) for v in mn],
+            "bbox_max": [_r(v) for v in mx],
+        })
+    return listed
+
+
+def _ground_warning(layout, z_min):
+    if layout.get("below_ground"):
+        return (
+            f"model goes {abs(z_min):.3f} m below the ground plane (z_min = {z_min:.3f} m): "
+            "move every part up"
+        )
+    if layout.get("floating"):
+        return (
+            f"model floats {z_min:.3f} m above the ground plane (z_min = {z_min:.3f} m): "
+            "move every part down"
+        )
+    return None
+
+
+def _support_warning(layout):
+    support = layout.get("support") or {}
+    if not support.get("inverted_support"):
+        return None
+    percent = int(round(100 * float(support.get("band_fraction", SUPPORT_BAND_FRACTION))))
+    return (
+        "inverted_support: the model looks upside down: the lowest "
+        f"{percent}% of its height "
+        f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
+        f"the highest part only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
+        "The big flat part (tabletop, seat) must be at the top, the small legs/feet at the bottom"
+    )
+
+
+def _floating_warnings(layout):
+    warnings = []
+    for item in layout.get("floating_parts") or []:
+        if not isinstance(item, dict):
+            continue
+        warnings.append(
+            f"floating_part: {item.get('name')} touches neither the ground nor a grounded part "
+            f"(gap {item.get('gap')} m to {item.get('toward')}): {item.get('move')}"
+        )
+    return warnings
+
+
+def _overlap_warnings(layout, strong_overlap_ratio, max_size_ratio):
+    warnings = []
+    for item in layout.get("overlaps") or []:
+        if not isinstance(item, dict):
+            continue
+        ratio = float(item.get("ratio", 0.0))
+        if ratio >= strong_overlap_ratio and float(item.get("size_ratio", 1.0)) <= max_size_ratio:
+            percent = int(round(100.0 * ratio))
+            warnings.append(
+                f"parts {item.get('a')} and {item.get('b')} overlap deeply "
+                f"({item.get('volume')} m^3, {percent}% of the smaller part)"
+            )
+    return warnings
 
 
 def layout_warnings(
@@ -441,48 +541,79 @@ def layout_warnings(
     if not layout or not layout.get("shells"):
         return warnings
     z_min = float(layout.get("z_min", 0.0))
-    if layout.get("below_ground"):
-        warnings.append(
-            f"model goes {abs(z_min):.3f} m below the ground plane (z_min = {z_min:.3f} m): "
-            "move every part up"
-        )
-    elif layout.get("floating"):
-        warnings.append(
-            f"model floats {z_min:.3f} m above the ground plane (z_min = {z_min:.3f} m): "
-            "move every part down"
-        )
-    support = layout.get("support") or {}
-    if support.get("inverted_support"):
-        warnings.append(
-            "inverted_support: the model looks upside down: the lowest "
-            f"{int(round(100 * float(support.get('band_fraction', SUPPORT_BAND_FRACTION))))}% of its height "
-            f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
-            f"the highest part only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
-            "The big flat part (tabletop, seat) must be at the top, the small legs/feet at the bottom"
-        )
-    for item in layout.get("floating_parts") or []:
-        if not isinstance(item, dict):
-            continue
-        warnings.append(
-            f"floating_part: {item.get('name')} touches neither the ground nor a grounded part "
-            f"(gap {item.get('gap')} m to {item.get('toward')}): {item.get('move')}"
-        )
-    for item in layout.get("overlaps") or []:
-        if not isinstance(item, dict):
-            continue
-        if (
-            float(item.get("ratio", 0.0)) >= strong_overlap_ratio
-            and float(item.get("size_ratio", 1.0)) <= max_size_ratio
-        ):
-            percent = int(round(100.0 * float(item.get("ratio", 0.0))))
-            warnings.append(
-                f"parts {item.get('a')} and {item.get('b')} overlap deeply "
-                f"({item.get('volume')} m^3, {percent}% of the smaller part)"
-            )
+    ground = _ground_warning(layout, z_min)
+    if ground:
+        warnings.append(ground)
+    support = _support_warning(layout)
+    if support:
+        warnings.append(support)
+    warnings.extend(_floating_warnings(layout))
+    warnings.extend(_overlap_warnings(layout, strong_overlap_ratio, max_size_ratio))
     return warnings
 
 
 PREFLIGHT_CHECKS = ("build", "on_ground", "upright", "connected", "overlaps")
+
+
+def _preflight_deep_overlaps(overlaps):
+    deep = []
+    for item in overlaps:
+        if not isinstance(item, dict):
+            continue
+        if (
+            float(item.get("ratio", 0.0) or 0.0) >= DEFAULT_STRONG_OVERLAP_RATIO
+            and float(item.get("size_ratio", 1.0) or 1.0) <= DEFAULT_STRONG_OVERLAP_SIZE_RATIO
+        ):
+            deep.append({
+                "a": item.get("a"),
+                "b": item.get("b"),
+                "ratio": item.get("ratio"),
+            })
+    return deep
+
+
+def _preflight_checks(built, on_ground, upright, connected, deep_overlaps):
+    checks = {
+        "build": built,
+        "on_ground": built and on_ground,
+        "upright": built and upright,
+        "connected": built and connected,
+        "overlaps": built and not deep_overlaps,
+    }
+    if not built:
+        failed = ["build"]
+    else:
+        failed = [name for name in PREFLIGHT_CHECKS if not checks[name]]
+    return checks, failed
+
+
+def _preflight_layout_facts(layout, on_ground, upright, connected, overlaps, deep_overlaps):
+    floating = layout.get("floating_parts") or []
+    return {
+        "z_min": layout.get("z_min"),
+        "z_max": layout.get("z_max"),
+        "on_ground": on_ground,
+        "upright": upright,
+        "connected": connected,
+        "floating_parts": [
+            {
+                "name": item.get("name"),
+                "gap": item.get("gap"),
+                "move": item.get("move"),
+            }
+            for item in floating[:8]
+            if isinstance(item, dict)
+        ],
+        "overlap_pairs": len(overlaps),
+        "deep_overlaps": deep_overlaps,
+    }
+
+
+def _preflight_error(error):
+    if not error:
+        return error
+    text = str(error).strip()
+    return text.splitlines()[-1] if text else "build error"
 
 
 def preflight_report(report):
@@ -503,58 +634,15 @@ def preflight_report(report):
     on_ground = bool(checks_in.get("on_ground", layout.get("on_ground", False)))
     upright = bool(checks_in.get("upright", not support.get("inverted_support", False)))
     connected = bool(checks_in.get("connected", not floating))
-    deep_overlaps = []
-    for item in overlaps:
-        if not isinstance(item, dict):
-            continue
-        if (
-            float(item.get("ratio", 0.0) or 0.0) >= DEFAULT_STRONG_OVERLAP_RATIO
-            and float(item.get("size_ratio", 1.0) or 1.0) <= DEFAULT_STRONG_OVERLAP_SIZE_RATIO
-        ):
-            deep_overlaps.append({
-                "a": item.get("a"),
-                "b": item.get("b"),
-                "ratio": item.get("ratio"),
-            })
-    checks = {
-        "build": built,
-        "on_ground": built and on_ground,
-        "upright": built and upright,
-        "connected": built and connected,
-        "overlaps": built and not deep_overlaps,
-    }
-    if not built:
-        failed = ["build"]
-    else:
-        failed = [name for name in PREFLIGHT_CHECKS if not checks[name]]
-    layout_facts = {
-        "z_min": layout.get("z_min"),
-        "z_max": layout.get("z_max"),
-        "on_ground": on_ground,
-        "upright": upright,
-        "connected": connected,
-        "floating_parts": [
-            {
-                "name": item.get("name"),
-                "gap": item.get("gap"),
-                "move": item.get("move"),
-            }
-            for item in floating[:8]
-            if isinstance(item, dict)
-        ],
-        "overlap_pairs": len(overlaps),
-        "deep_overlaps": deep_overlaps,
-    }
-    error = report.get("error")
-    if error:
-        error = str(error).strip().splitlines()[-1] if str(error).strip() else "build error"
+    deep_overlaps = _preflight_deep_overlaps(overlaps)
+    checks, failed = _preflight_checks(built, on_ground, upright, connected, deep_overlaps)
     return {
         "stage": "preflight",
         "ok": built and not failed,
         "checks": checks,
         "failed": failed,
-        "layout": layout_facts,
+        "layout": _preflight_layout_facts(layout, on_ground, upright, connected, overlaps, deep_overlaps),
         "warnings": layout_warnings(layout) if layout else [],
-        "error": error,
+        "error": _preflight_error(report.get("error")),
         "dimensions": report.get("dimensions", []),
     }

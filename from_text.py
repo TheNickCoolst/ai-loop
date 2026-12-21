@@ -16,9 +16,12 @@ Steps:
      so it does not guess ground contact, orientation or floating parts from the images.
 Output: OUT/start.py, OUT/round_N/, OUT/final.py, OUT/history.json, OUT/request.txt
 Exit code 0: a round passed all checks. Exit code 1: failed or stopped without success.
+--json prints one clean JSON summary on stdout; progress lines and the loop output
+are written to stderr.
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -45,7 +48,8 @@ def slugify(text):
     return slug[:40].strip("-") or "model"
 
 
-def generate_script(description, cfg, target_size, attempts=3):
+def generate_script(description, cfg, target_size, attempts=3, log=None):
+    emit = log or (lambda message: print(message, flush=True))
     prompt = GENERATE_PROMPT.format(description=description, target_size=target_size)
     last_reason = "no reply"
     for attempt in range(1, attempts + 1):
@@ -53,15 +57,45 @@ def generate_script(description, cfg, target_size, attempts=3):
             reply = loop.chat_completion(cfg, loop.SYSTEM_PROMPT, prompt)
         except RuntimeError as exc:
             last_reason = str(exc)
-            print(f"  attempt {attempt}: {last_reason}", flush=True)
+            emit(f"  attempt {attempt}: {last_reason}")
             continue
         code = loop.extract_code(reply)
         if code is not None:
             return code, None
         last_reason = "the reply had no Python code"
-        print(f"  attempt {attempt}: {last_reason}", flush=True)
+        emit(f"  attempt {attempt}: {last_reason}")
         prompt += "\n\nYour last reply had no valid Python code block. Answer with one ```python code block only."
     return None, last_reason
+
+
+def write_text_file(path, text):
+    """Write a UTF-8 text file. Returns an error message, or None on success."""
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    except OSError as exc:
+        return f"could not write {path}: {exc}"
+    return None
+
+
+def json_summary(args, out_dir, cfg, judge_model, *, start_script=None,
+                 loop_returncode=None, failed=(), error=None):
+    """Build the clean JSON summary printed by --json."""
+    failed = list(failed)
+    ok = error is None and loop_returncode == 0 and not failed
+    return {
+        "stage": "from_text",
+        "description": args.description,
+        "out_dir": out_dir,
+        "model": cfg.get("model", "") if isinstance(cfg, dict) else "",
+        "judge_model": judge_model or None,
+        "start_script": start_script,
+        "loop_returncode": loop_returncode,
+        "ok": ok,
+        "failed": failed,
+        "error": error,
+        "message": "completed" if ok else (error or "failed"),
+    }
 
 
 def main():
@@ -80,50 +114,74 @@ def main():
     parser.add_argument("--judge-model", default="", help="vision model id; enables the vision judge (default: BLENDER_AI_VISION_MODEL)")
     parser.add_argument("--judge-key", default="", help="vision model key (default: BLENDER_AI_VISION_KEY)")
     parser.add_argument("--min-score", type=int, default=7, help="vision judge score needed to pass (default 7)")
+    parser.add_argument("--json", action="store_true",
+                        help="print one clean JSON summary on stdout; progress lines go to stderr")
     args = parser.parse_args()
     loop.validate_args(args)
+
+    def say(message):
+        print(message, file=sys.stderr if args.json else sys.stdout, flush=True)
+
+    def fail(out_dir, cfg, judge_model, failed, error, start_script=None, loop_rc=None):
+        if args.json:
+            summary = json_summary(
+                args, out_dir, cfg, judge_model, start_script=start_script,
+                loop_returncode=loop_rc, failed=failed, error=error,
+            )
+            print(json.dumps(summary, indent=2))
+        else:
+            print(f"FAIL: {error}")
+        return 1
 
     cfg = {
         "url": args.llm_url or os.environ.get("BLENDER_AI_LLM_URL", ""),
         "model": args.llm_model or os.environ.get("BLENDER_AI_LLM_MODEL", ""),
         "key": args.llm_key or os.environ.get("BLENDER_AI_LLM_KEY", ""),
     }
-    if not cfg["url"] or not cfg["model"]:
-        raise SystemExit(
-            "This mode needs a language model. Set BLENDER_AI_LLM_URL and BLENDER_AI_LLM_MODEL "
-            "(or pass --llm-url and --llm-model)."
-        )
-
-    out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", "text-" + slugify(args.description))
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-    except OSError as exc:
-        raise SystemExit(f"cannot create output folder {out_dir}: {exc}") from exc
-    with open(os.path.join(out_dir, "request.txt"), "w", encoding="utf-8") as handle:
-        handle.write(args.description + "\n")
-
     judge_model = args.judge_model or os.environ.get("BLENDER_AI_VISION_MODEL", "")
     judge_url = args.judge_url or os.environ.get("BLENDER_AI_VISION_URL", "") or cfg["url"]
     judge_key = args.judge_key or os.environ.get("BLENDER_AI_VISION_KEY", "") or cfg["key"]
+    out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", "text-" + slugify(args.description))
 
-    print(f"Description: {args.description}")
-    print(f"Model: {cfg['model']} ({cfg['url']})")
+    if not cfg["url"] or not cfg["model"]:
+        message = (
+            "This mode needs a language model. Set BLENDER_AI_LLM_URL and BLENDER_AI_LLM_MODEL "
+            "(or pass --llm-url and --llm-model)."
+        )
+        if args.json:
+            return fail(out_dir, cfg, judge_model, ["config"], message)
+        raise SystemExit(message)
+
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        message = f"cannot create output folder {out_dir}: {exc}"
+        if args.json:
+            return fail(out_dir, cfg, judge_model, ["output"], message)
+        raise SystemExit(message) from exc
+
+    write_error = write_text_file(os.path.join(out_dir, "request.txt"), args.description + "\n")
+    if write_error:
+        return fail(out_dir, cfg, judge_model, ["output"], write_error)
+
+    say(f"Description: {args.description}")
+    say(f"Model: {cfg['model']} ({cfg['url']})")
     if judge_model:
-        print(f"Vision judge: {judge_model} ({judge_url}), pass score >= {args.min_score}")
+        say(f"Vision judge: {judge_model} ({judge_url}), pass score >= {args.min_score}")
     else:
-        print("Vision judge: off (pass --judge-model to check the look against the description)")
-    sys.stdout.flush()
-    print("Writing the first script...", flush=True)
-    code, reason = generate_script(args.description, cfg, args.target_size)
+        say("Vision judge: off (pass --judge-model to check the look against the description)")
+    say("Writing the first script...")
+    code, reason = generate_script(args.description, cfg, args.target_size, log=say)
     if code is None:
-        print(f"FAIL: the model gave no usable script ({reason}).")
-        return 1
+        return fail(out_dir, cfg, judge_model, ["generate"],
+                    f"the model gave no usable script ({reason})")
 
     start_path = os.path.join(out_dir, "start.py")
-    with open(start_path, "w", encoding="utf-8") as handle:
-        handle.write(code)
-    print(f"First script: {start_path}", flush=True)
-    print("Running check and repair loop...", flush=True)
+    write_error = write_text_file(start_path, code)
+    if write_error:
+        return fail(out_dir, cfg, judge_model, ["output"], write_error)
+    say(f"First script: {start_path}")
+    say("Running check and repair loop...")
 
     cmd = [
         sys.executable, os.path.join(HERE, "loop.py"), start_path,
@@ -145,7 +203,29 @@ def main():
                 "--min-score", str(args.min_score)]
         if judge_key:
             cmd += ["--judge-key", judge_key]
-    return subprocess.run(cmd).returncode
+    try:
+        if args.json:
+            proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            child_output = (proc.stdout or "") + (proc.stderr or "")
+            if child_output:
+                print(child_output, file=sys.stderr, end="" if child_output.endswith("\n") else "\n")
+        else:
+            proc = subprocess.run(cmd)
+    except OSError as exc:
+        return fail(out_dir, cfg, judge_model, ["loop"], f"could not start loop.py: {exc}",
+                    start_script=start_path)
+
+    loop_rc = proc.returncode
+    if loop_rc != 0:
+        error = f"loop.py exited with code {loop_rc}"
+        return fail(out_dir, cfg, judge_model, ["loop"], error,
+                    start_script=start_path, loop_rc=loop_rc)
+    if args.json:
+        summary = json_summary(
+            args, out_dir, cfg, judge_model, start_script=start_path, loop_returncode=loop_rc,
+        )
+        print(json.dumps(summary, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
