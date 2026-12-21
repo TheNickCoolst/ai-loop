@@ -62,6 +62,12 @@ def print_summary(report, out_dir, script):
     print(f"  shells:     {report.get('loose_parts', 0)}")
     print(f"  manifold:   {'yes' if checks.get('watertight') else 'NO'} "
           f"(non-manifold edges: {report.get('non_manifold_edges', 0)}, boundary: {report.get('boundary_edges', 0)})")
+    layout = report.get("layout") or {}
+    if layout:
+        ground = "yes" if layout.get("on_ground") else "NO"
+        overlaps = len(layout.get("overlaps") or [])
+        print(f"  layout:     z_min={layout.get('z_min', 0):.3f} m, z_max={layout.get('z_max', 0):.3f} m, "
+              f"on ground: {ground}, overlapping part pairs: {overlaps}")
     for warning in report.get("warnings", []):
         print(f"  warning:    {warning}")
     renders = report.get("renders", [])

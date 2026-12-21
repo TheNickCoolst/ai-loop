@@ -1,0 +1,346 @@
+"""Mocked unit tests for the world-space layout diagnosis (no Blender needed)."""
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import geometry_diag  # noqa: E402
+
+
+def _load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+loop = _load("ai_loop_loop_layout", "loop.py")
+
+SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+
+
+def shell(name, mn, mx):
+    return {"name": name, "bbox_min": list(mn), "bbox_max": list(mx)}
+
+
+def table_shells(*, top_z=0.72, leg_z0=0.0, leg_z1=0.72):
+    """A thin tabletop and four thin legs; the legs touch the underside of the top."""
+    shells = [shell("Top", (-0.5, -0.5, top_z), (0.5, 0.5, top_z + 0.06))]
+    for i, (x, y) in enumerate(((0.42, 0.42), (0.42, -0.42), (-0.42, 0.42), (-0.42, -0.42))):
+        shells.append(shell(f"Leg{i}", (x - 0.04, y - 0.04, leg_z0), (x + 0.04, y + 0.04, leg_z1)))
+    return shells
+
+
+def bbox_of(shells):
+    lo = [min(s["bbox_min"][axis] for s in shells) for axis in range(3)]
+    hi = [max(s["bbox_max"][axis] for s in shells) for axis in range(3)]
+    return lo, hi
+
+
+class DiagnoseTests(unittest.TestCase):
+    def test_standing_table_is_on_ground_without_overlaps(self):
+        shells = table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["on_ground"])
+        self.assertFalse(layout["below_ground"])
+        self.assertFalse(layout["floating"])
+        self.assertEqual(layout["z_min"], 0.0)
+        self.assertEqual(layout["z_max"], 0.78)
+        self.assertEqual(layout["overlaps"], [])
+        self.assertEqual(len(layout["shells"]), 5)
+
+    def test_model_below_ground_is_flagged(self):
+        # upside-down table: top sits at the bottom, legs reach up
+        shells = [shell("Top", (-0.5, -0.5, -0.5), (0.5, 0.5, -0.44))]
+        shells.append(shell("Leg0", (0.38, 0.38, -0.44), (0.46, 0.46, 0.28)))
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertFalse(layout["on_ground"])
+        self.assertTrue(layout["below_ground"])
+        self.assertFalse(layout["floating"])
+        self.assertEqual(layout["ground_gap"], -0.5)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertTrue(any("below the ground" in w for w in warnings))
+
+    def test_floating_model_is_flagged(self):
+        shells = [shell("Box", (-0.5, -0.5, 0.3), (0.5, 0.5, 0.8))]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["floating"])
+        self.assertFalse(layout["below_ground"])
+        self.assertFalse(layout["on_ground"])
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertTrue(any("floats" in w for w in warnings))
+
+    def test_small_gap_within_tolerance_counts_as_on_ground(self):
+        shells = [shell("Box", (-0.5, -0.5, 0.005), (0.5, 0.5, 0.505))]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["on_ground"])
+        self.assertGreater(layout["ground_tolerance"], 0.005)
+
+    def test_empty_scene_is_not_on_ground(self):
+        layout = geometry_diag.diagnose([0, 0, 0], [0, 0, 0], [])
+        self.assertFalse(layout["on_ground"])
+        self.assertEqual(layout["overlaps"], [])
+        self.assertEqual(geometry_diag.layout_warnings(layout), [])
+
+    def test_deep_overlap_between_parts_is_reported(self):
+        shells = [
+            shell("Top", (-0.5, -0.5, 0.0), (0.5, 0.5, 0.6)),
+            shell("Leg0", (0.38, 0.38, 0.0), (0.46, 0.46, 0.7)),
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertEqual(len(layout["overlaps"]), 1)
+        item = layout["overlaps"][0]
+        self.assertEqual(item["a"], "Top")
+        self.assertEqual(item["b"], "Leg0")
+        # leg inside the block: 0.08 * 0.08 * 0.6
+        self.assertAlmostEqual(item["volume"], 0.0038, places=4)
+        self.assertAlmostEqual(item["ratio"], 0.857, places=2)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertTrue(any("overlap deeply" in w for w in warnings))
+
+    def test_touching_parts_have_no_overlap(self):
+        shells = [
+            shell("Top", (-0.5, -0.5, 0.72), (0.5, 0.5, 0.78)),
+            shell("Leg0", (0.38, 0.38, 0.0), (0.46, 0.46, 0.72)),
+        ]
+        self.assertEqual(geometry_diag.find_overlaps(shells), [])
+
+    def test_small_overlap_is_below_ratio_threshold(self):
+        shells = [
+            shell("Wall", (0.0, -0.5, 0.0), (0.5, 0.5, 1.0)),
+            shell("Handle", (0.4, -0.05, 0.4), (0.7, 0.05, 0.6)),
+        ]
+        # overlap 0.1 * 0.1 * 0.2 = 0.002 against handle volume 0.3 * 0.1 * 0.2 = 0.006
+        overlaps = geometry_diag.find_overlaps(shells)
+        self.assertEqual(len(overlaps), 1)
+        self.assertAlmostEqual(overlaps[0]["ratio"], 0.333, places=2)
+        self.assertEqual(geometry_diag.find_overlaps(shells, min_ratio=0.5), [])
+
+    def test_overlap_volume_zero_for_separated_boxes(self):
+        self.assertEqual(
+            geometry_diag.overlap_volume([0, 0, 0], [1, 1, 1], [2, 0, 0], [3, 1, 1]),
+            0.0,
+        )
+
+    def test_only_first_shells_are_listed_in_layout(self):
+        shells = [shell(f"S{i}", (0, 0, 0), (0.01, 0.01, 0.01)) for i in range(20)]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells, max_shells=4)
+        self.assertEqual(len(layout["shells"]), 4)
+        self.assertEqual(len(layout["overlaps"]), 8)  # default limit
+
+
+def _report(**overrides):
+    shells = table_shells()
+    lo, hi = bbox_of(shells)
+    layout = geometry_diag.diagnose(lo, hi, shells)
+    report = {
+        "ok": True,
+        "error": None,
+        "objects": ["Top", "Leg0"],
+        "dimensions": [1.0, 1.0, 0.78],
+        "degenerate_faces": 0,
+        "layout": layout,
+        "checks": {
+            "has_mesh": True, "watertight": True, "no_loose_vertices": True, "on_ground": True,
+        },
+    }
+    report.update(overrides)
+    return report
+
+
+def _misplaced_report(z_min):
+    """Report of a model whose lowest point is at z_min instead of 0."""
+    shift = z_min
+    shells = table_shells()
+    shells = [
+        shell(s["name"], (s["bbox_min"][0], s["bbox_min"][1], s["bbox_min"][2] + shift),
+              (s["bbox_max"][0], s["bbox_max"][1], s["bbox_max"][2] + shift))
+        for s in shells
+    ]
+    lo, hi = bbox_of(shells)
+    layout = geometry_diag.diagnose(lo, hi, shells)
+    return _report(layout=layout, checks={
+        "has_mesh": True, "watertight": True, "no_loose_vertices": True, "on_ground": False,
+    })
+
+
+class _FakeHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length))
+        self.server.requests.append(body)
+        data = json.dumps({"choices": [{"message": {"content": self.server.reply}}]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class RepairPromptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHandler)
+        cls.server.requests = []
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.cfg = {"url": f"http://127.0.0.1:{cls.server.server_address[1]}", "model": "test-model", "key": ""}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+    def setUp(self):
+        self.server.requests.clear()
+        self.server.reply = "```python\nimport bpy\nprint('new')\n```"
+
+    def _prompt(self, report):
+        new_text, _ = loop.llm_fix(SCRIPT, report, self.cfg, task="a simple wooden table")
+        self.assertIsNotNone(new_text)
+        self.assertEqual(len(self.server.requests), 1)
+        return self.server.requests[0]["messages"][1]["content"]
+
+    def test_prompt_contains_layout_numbers_and_part_boxes(self):
+        prompt = self._prompt(_report())
+        self.assertIn("World-space layout measured by the harness", prompt)
+        self.assertIn("z_min = 0.0 m", prompt)
+        self.assertIn("z_max = 0.78 m", prompt)
+        self.assertIn("OK: the lowest point touches the ground plane", prompt)
+        self.assertIn("No two parts overlap", prompt)
+        self.assertIn("Top: min=(-0.5, -0.5, 0.72) max=(0.5, 0.5, 0.78)", prompt)
+        self.assertIn("Leg0:", prompt)
+        self.assertIn("Use these numbers instead of guessing", prompt)
+
+    def test_below_ground_prompt_tells_model_to_move_up(self):
+        prompt = self._prompt(_misplaced_report(-0.5))
+        self.assertIn("goes 0.500 m BELOW the ground plane", prompt)
+        self.assertIn("Move every part UP by +0.500 m", prompt)
+        self.assertNotIn("OK: the lowest point touches", prompt)
+
+    def test_floating_prompt_tells_model_to_move_down(self):
+        prompt = self._prompt(_misplaced_report(0.25))
+        self.assertIn("floats 0.250 m ABOVE the ground plane", prompt)
+        self.assertIn("Move every part DOWN by 0.250 m", prompt)
+
+    def test_overlaps_are_listed_in_prompt(self):
+        report = _report()
+        report["layout"]["overlaps"] = [
+            {"a": "Top", "b": "Leg0", "volume": 0.0038, "ratio": 0.79},
+        ]
+        prompt = self._prompt(report)
+        self.assertIn("Top and Leg0: overlap volume 0.0038 m^3 (79% of the smaller part)", prompt)
+
+    def test_prompt_without_layout_still_works(self):
+        report = _report()
+        report["layout"] = {}
+        prompt = self._prompt(report)
+        self.assertNotIn("World-space layout", prompt)
+        self.assertIn("Checks that must pass", prompt)
+
+    def test_report_json_in_prompt_includes_layout(self):
+        prompt = self._prompt(_report())
+        self.assertIn('"layout"', prompt)
+        self.assertIn('"on_ground": true', prompt)
+
+
+class GroundRuleFixTests(unittest.TestCase):
+    def test_floating_report_gets_ground_shift_block(self):
+        report = _misplaced_report(0.3)
+        new_text, desc = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("_o.location.z -= _min_z", new_text)
+        self.assertIn("ground", desc)
+        self.assertTrue(new_text.startswith(SCRIPT.rstrip()))
+
+    def test_grounded_report_needs_no_ground_fix(self):
+        self.assertIsNone(loop.rule_fix(SCRIPT, _report(), 1.0)[0])
+
+    def test_second_fix_replaces_first_ground_block(self):
+        once, _ = loop.rule_fix(SCRIPT, _misplaced_report(0.3), 1.0)
+        size_report = _misplaced_report(0.3)
+        size_report["dimensions"] = [0.2, 0.2, 0.156]
+        twice, _ = loop.rule_fix(once, size_report, 1.0)
+        self.assertEqual(twice.count(loop.RULE_BEGIN), 1)
+        self.assertEqual(twice.count("_min_z"), 3)
+        self.assertIn("_fix_target = 1.0", twice)
+
+    def test_rule_block_omits_ground_code_by_default(self):
+        block = loop.build_rule_block(cleanup=False, solidify=False, scale=False, target_size=1.0)
+        self.assertNotIn("_min_z", block)
+        with_ground = loop.build_rule_block(
+            cleanup=False, solidify=False, scale=False, target_size=1.0, ground=True
+        )
+        self.assertIn("_min_z", with_ground)
+
+    def test_signature_changes_with_ground_state(self):
+        grounded = loop.signature(_report())
+        floating = loop.signature(_misplaced_report(0.3))
+        self.assertNotEqual(grounded, floating)
+
+    def test_layout_only_report_without_on_ground_check_is_fixed(self):
+        report = _misplaced_report(0.3)
+        del report["checks"]["on_ground"]
+        new_text, desc = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("_min_z", new_text)
+        self.assertIn("ground", desc)
+
+
+class GroundLoopIntegrationTests(unittest.TestCase):
+    def test_loop_repairs_floating_model_then_passes(self):
+        floating = _misplaced_report(0.3)
+        floating["layout"] = dict(floating["layout"])
+        grounded = _report()
+        reports = [floating, grounded]
+        calls = {"n": 0}
+
+        def fake_round(script_path, round_dir, args):
+            index = min(calls["n"], len(reports) - 1)
+            calls["n"] += 1
+            return reports[index]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "model.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write(SCRIPT)
+            out = os.path.join(tmp, "out")
+            argv = ["loop.py", script, "--out", out, "--max-rounds", "3", "--fixer", "rules"]
+            with mock.patch.object(loop, "run_round", side_effect=fake_round), \
+                 mock.patch.object(loop, "pick_fixer", return_value=("rules", None)), \
+                 mock.patch.object(loop.sys, "argv", argv):
+                code = loop.main()
+            self.assertEqual(code, 0)
+            self.assertEqual(calls["n"], 2)
+            with open(os.path.join(out, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertIn("ground", history["rounds"][0]["fix"])
+            with open(os.path.join(out, "final.py"), encoding="utf-8") as handle:
+                final = handle.read()
+            self.assertIn("_min_z", final)
+
+
+if __name__ == "__main__":
+    unittest.main()

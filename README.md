@@ -4,7 +4,7 @@ A small prototype for AI-built Blender models:
 
 1. A build script writes `bpy` code. It builds the model from primitives, bmesh and modifiers.
 2. `run.py` starts Blender headless. It runs the build script in an empty scene.
-3. `blender_harness.py` checks the mesh (watertight, loose parts, size, materials) and renders 4 views (front, right, back, iso).
+3. `blender_harness.py` checks the mesh (watertight, loose parts, size, materials, world-space layout) and renders 4 views (front, right, back, iso).
 4. You (or a vision model) look at the renders and the warnings, then change the build script. Repeat.
 
 ## Use
@@ -33,9 +33,22 @@ Exit code 0 means: the build script ran and all checks passed. Exit code 1 means
 - `checks.watertight` — no non-manifold edges (no holes, no edges with more than 2 faces).
 - `checks.no_loose_vertices` — no vertices without edges.
 - `checks.has_mesh` — at least one mesh object exists.
+- `checks.on_ground` — the lowest point of the model touches the ground plane Z = 0 (tolerance: the larger of 1 cm and 2% of the model height). The model may not stand below the ground and may not float.
 - `loose_parts` — number of separate closed shells. A mug with a separate handle has 2. This is a warning, not a failure.
 - `dimensions` — bounding box size in meters.
+- `layout` — world-space numbers measured after the run (see below).
 - `warnings` — plain text hints for the AI or the human.
+
+### World-space layout (`layout` in `report.json`)
+
+The harness measures the world-space bounding box of the whole model and of each separate part (shell), with object locations, rotations and scale included. `geometry_diag.py` turns this into numbers:
+
+- `z_min`, `z_max`, `height` — lowest point, highest point and height in meters (Z is up, ground is Z = 0).
+- `on_ground`, `below_ground`, `floating`, `ground_gap`, `ground_tolerance` — ground contact.
+- `overlaps` — pairs of parts whose bounding boxes intersect: names, overlap volume in m³ and the share of the smaller part. Parts that only touch do not count. Strong overlaps (40% or more) also add a warning.
+- `shells` — the bounding box (min / max) of up to 16 parts.
+
+`loop.py` gives these numbers to the LLM fixer in the repair prompt (as text and inside the report JSON), so the model moves parts with real coordinates instead of guessing. The `rules` fixer moves the model so its lowest point is at Z = 0 when `on_ground` fails.
 
 ## Automatic repair loop
 
@@ -47,11 +60,12 @@ python3 ai-loop/loop.py ai-loop/example_open_plate.py
 
 Fixers (`--fixer auto|rules|llm`):
 
-- `rules` — offline and free. It repairs three problems:
+- `rules` — offline and free. It repairs four problems:
   - open mesh → adds a Solidify modifier.
   - loose vertices or zero-area faces → cleans the mesh with bmesh.
   - wrong size → scales the model to `--target-size` (default 1.0 m).
-  It cannot repair a script error or a scene without a mesh. Then the loop stops with a message.
+  - model below or above the ground → moves all objects so the lowest point is at Z = 0.
+  It cannot repair a script error, a scene without a mesh, or a wrong shape. Then the loop stops with a message.
 - `llm` — any OpenAI-compatible endpoint. The model gets the current script, the report JSON and the mesh rules, and returns a complete new script.
 
   ```sh
