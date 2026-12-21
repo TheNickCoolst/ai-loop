@@ -1,0 +1,225 @@
+"""Unit tests for the modules split out of loop.py, plus re-export checks."""
+
+import io
+import json
+import os
+import sys
+import types
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import llm_client  # noqa: E402
+import loop  # noqa: E402
+import repair_prompts  # noqa: E402
+import report_utils  # noqa: E402
+import rules_fixer  # noqa: E402
+
+SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+
+
+def _open_report(**overrides):
+    report = {
+        "ok": True, "error": None, "objects": ["Plate"], "dimensions": [1.0, 1.0, 1.0],
+        "degenerate_faces": 0,
+        "checks": {"has_mesh": True, "watertight": False, "no_loose_vertices": True,
+                   "on_ground": True, "connected": True},
+    }
+    report.update(overrides)
+    return report
+
+
+class ReexportTests(unittest.TestCase):
+    def test_loop_reexports_the_extracted_function_objects(self):
+        self.assertIs(loop.rule_fix, rules_fixer.rule_fix)
+        self.assertIs(loop.build_rule_block, rules_fixer.build_rule_block)
+        self.assertIs(loop.floating_obj_moves, rules_fixer.floating_obj_moves)
+        self.assertIs(loop.read_rule_state, rules_fixer.read_rule_state)
+        self.assertIs(loop.chat_completion, llm_client.chat_completion)
+        self.assertIs(loop.extract_code, llm_client.extract_code)
+        self.assertIs(loop.SYSTEM_PROMPT, repair_prompts.SYSTEM_PROMPT)
+        self.assertIs(loop.format_layout_prompt, repair_prompts.format_layout_prompt)
+        self.assertIs(loop.passed, report_utils.passed)
+        self.assertIs(loop.signature, report_utils.signature)
+        self.assertIs(loop.print_round, report_utils.print_round)
+        self.assertEqual(loop.RULE_BEGIN, rules_fixer.RULE_BEGIN)
+        self.assertEqual(loop.RULE_END, rules_fixer.RULE_END)
+        self.assertEqual(loop.RULE_STATE_PREFIX, rules_fixer.RULE_STATE_PREFIX)
+
+
+class RulesFixerModuleTests(unittest.TestCase):
+    def test_rule_fix_repairs_open_mesh_directly(self):
+        new_text, desc = rules_fixer.rule_fix(SCRIPT, _open_report(), 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("SOLIDIFY", new_text)
+        self.assertIn(rules_fixer.RULE_STATE_PREFIX, new_text)
+        state = rules_fixer.read_rule_state(new_text)
+        self.assertTrue(state["solidify"])
+        self.assertIn("Solidify", desc)
+
+    def test_block_strip_and_state_roundtrip(self):
+        block = rules_fixer.build_rule_block(
+            cleanup=True, solidify=False, scale=False, target_size=1.0,
+            floating=[{"objects": ["Top"], "delta": [0.0, 0.0, -0.2]}],
+        )
+        combined = SCRIPT + block
+        state = rules_fixer.read_rule_state(combined)
+        self.assertEqual(state["moves"], [[["Top"], [0.0, 0.0, -0.2]]])
+        self.assertTrue(state["cleanup"])
+        self.assertFalse(state["solidify"])
+        cleaned = rules_fixer.strip_rule_block(combined)
+        self.assertNotIn(rules_fixer.RULE_BEGIN, cleaned)
+        self.assertEqual(rules_fixer.read_rule_state(cleaned), {})
+
+
+class RepairPromptModuleTests(unittest.TestCase):
+    def test_system_prompt_has_core_contract(self):
+        self.assertIn("Orientation check", repair_prompts.SYSTEM_PROMPT)
+        self.assertIn("Answer with one fenced ```python code block", repair_prompts.SYSTEM_PROMPT)
+        self.assertIn("read_factory_settings(use_empty=True)", repair_prompts.SYSTEM_PROMPT)
+
+    def test_build_user_prompt_includes_all_sections(self):
+        report = _open_report(
+            judge={"matches": False, "score": 4, "problems": ["legs look too thin"], "fix": "make legs thicker"},
+            layout={
+                "z_min": 0.0, "z_max": 1.0, "height": 1.0, "ground_tolerance": 0.02,
+                "below_ground": False, "floating": False,
+                "support": {"evaluated": True, "inverted_support": True, "band_fraction": 0.15,
+                            "bottom_area": 1.0, "bottom_parts": 1, "top_area": 0.01, "top_parts": 4},
+                "floating_parts": [], "connectivity": {"evaluated": True}, "overlaps": [],
+                "shells": [{"name": "Top", "bbox_min": [-0.5, -0.5, 0.0], "bbox_max": [0.5, 0.5, 0.06]}],
+            },
+            renders=["/tmp/front.png", "/tmp/right.png"],
+        )
+        prompt = repair_prompts.build_user_prompt(
+            SCRIPT, report, task="a simple table", history=["Round 1: failed checks upright"],
+        )
+        self.assertIn("Task the model must match: a simple table", prompt)
+        self.assertIn("Do not repeat these mistakes", prompt)
+        self.assertIn("score 4/10", prompt)
+        self.assertIn("legs look too thin", prompt)
+        self.assertIn("make legs thicker", prompt)
+        self.assertIn("UPSIDE DOWN", prompt)
+        self.assertIn("/tmp/front.png", prompt)
+        self.assertIn("Current build script:", prompt)
+        self.assertIn(SCRIPT.strip(), prompt)
+        self.assertIn("Write the complete corrected build script.", prompt)
+
+    def test_build_user_prompt_without_task_history_judge_or_layout(self):
+        prompt = repair_prompts.build_user_prompt(SCRIPT, _open_report())
+        self.assertNotIn("Task the model must match", prompt)
+        self.assertNotIn("Do not repeat these mistakes", prompt)
+        self.assertNotIn("vision judge", prompt)
+        self.assertNotIn("World-space layout", prompt)
+        self.assertIn("Checks that must pass:", prompt)
+        self.assertIn("Renders (for your information, not shown here): none", prompt)
+
+
+class LlmClientModuleTests(unittest.TestCase):
+    def test_extract_code_direct(self):
+        reply = "text\n```python\nimport bpy\nprint(1)\n```\nmore"
+        self.assertEqual(llm_client.extract_code(reply), "import bpy\nprint(1)\n")
+        self.assertIsNone(llm_client.extract_code("no code"))
+
+    def _cfg(self):
+        return {"url": "http://example.test/v1", "model": "test-model", "key": "secret-key"}
+
+    def test_chat_completion_builds_request_and_parses_reply(self):
+        captured = {}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return json.dumps({"choices": [{"message": {"content": "hello"}}]}).encode("utf-8")
+
+        def fake_urlopen(request, timeout=0):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.headers)
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return _Resp()
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen):
+            content = llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(content, "hello")
+        self.assertEqual(captured["url"], "http://example.test/v1/chat/completions")
+        self.assertEqual(captured["headers"].get("Authorization"), "Bearer secret-key")
+        self.assertEqual(captured["body"]["model"], "test-model")
+        self.assertEqual(captured["body"]["messages"][0]["content"], "sys")
+        self.assertEqual(captured["body"]["messages"][1]["content"], "user")
+        self.assertEqual(captured["timeout"], 180)
+
+    def test_chat_completion_invalid_json_raises_runtime_error(self):
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return b"not json"
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", return_value=_Resp()), \
+                mock.patch.object(llm_client.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertIn("not valid JSON", str(ctx.exception))
+
+
+class ReportUtilsModuleTests(unittest.TestCase):
+    def _report(self, **overrides):
+        report = {
+            "ok": True, "error": None, "checks": {"has_mesh": True, "watertight": True},
+            "warnings": [], "dimensions": [1.0, 1.0, 1.0],
+        }
+        report.update(overrides)
+        return report
+
+    def test_passed_and_signature(self):
+        self.assertTrue(report_utils.passed(self._report()))
+        self.assertFalse(report_utils.passed(self._report(ok=False)))
+        self.assertFalse(report_utils.passed(self._report(error="boom")))
+        self.assertFalse(report_utils.passed(self._report(checks={"watertight": False})))
+        first = report_utils.signature(self._report())
+        self.assertEqual(first, report_utils.signature(self._report()))
+        self.assertNotEqual(first, report_utils.signature(self._report(warnings=["changed"])))
+
+    def test_print_round_output(self):
+        report = self._report(
+            non_manifold_edges=0, loose_parts=1,
+            layout={"z_min": 0.0, "z_max": 1.0, "on_ground": True, "overlaps": [],
+                    "support": {"inverted_support": False}, "floating_parts": []},
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            report_utils.print_round(1, 2, report, fix_desc="LLM rewrote the script")
+        text = out.getvalue()
+        self.assertIn("Round 1/2: PASS", text)
+        self.assertIn("on ground: yes", text)
+        self.assertIn("fix: LLM rewrote the script", text)
+
+    def test_print_round_failed_with_judge(self):
+        report = self._report(checks={"watertight": False}, dimensions=[1.0, 1.0, 0.5])
+        verdict = {"matches": False, "score": 4, "problems": ["thin legs"], "fix": "thicker"}
+        with redirect_stdout(io.StringIO()) as out:
+            report_utils.print_round(2, 3, report, verdict=verdict, judge_ok=False, fix_reason="no rule matches")
+        text = out.getvalue()
+        self.assertIn("Round 2/3: FAIL (watertight)", text)
+        self.assertIn("judge: FAIL  score=4/10", text)
+        self.assertIn("problem: thin legs", text)
+        self.assertIn("judge fix: thicker", text)
+        self.assertIn("stop: no rule matches", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

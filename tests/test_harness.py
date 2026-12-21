@@ -144,6 +144,8 @@ class RealBlenderHarnessEdgeTests(unittest.TestCase):
             self.assertIsNone(report["error"])
             self.assertEqual(report["objects"], [])
             self.assertEqual(report["renders"], [])
+            self.assertIsNone(report["error_stage"])
+            self.assertIsNone(report["error_type"])
             self.assertEqual(report["checks"]["has_mesh"], False)
             self.assertEqual(report["checks"]["watertight"], False)
             self.assertEqual(report["checks"]["on_ground"], False)
@@ -196,6 +198,8 @@ class RealBlenderHarnessEdgeTests(unittest.TestCase):
             self.assertTrue(report is not None, proc.stdout + proc.stderr)
             self.assertFalse(report["ok"])
             self.assertIn("RuntimeError: boom from build script", report["error"])
+            self.assertEqual(report["error_stage"], "build")
+            self.assertEqual(report["error_type"], "RuntimeError")
             self.assertEqual(report["renders"], [])
             self.assertEqual(report["checks"], {})
 
@@ -210,6 +214,8 @@ class RealBlenderHarnessEdgeTests(unittest.TestCase):
             self.assertFalse(report["ok"])
             self.assertIsNotNone(report["error"])
             self.assertIn("renders", report["error"])
+            self.assertEqual(report["error_stage"], "render")
+            self.assertEqual(report["error_type"], "FileExistsError")
             self.assertEqual(report["renders"], [])
             # the mesh analysis ran before the render step failed
             self.assertTrue(all(report["checks"].values()), report["checks"])

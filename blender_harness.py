@@ -171,6 +171,7 @@ def analyze_scene():
 
 
 def _setup_world():
+    """Set up the render world. Returns a warning text when node setup failed."""
     scene = bpy.context.scene
     world = bpy.data.worlds.new("HarnessWorld")
     scene.world = world
@@ -180,10 +181,36 @@ def _setup_world():
         if bg is not None:
             bg.inputs["Color"].default_value = (0.22, 0.23, 0.26, 1.0)
             bg.inputs["Strength"].default_value = 0.7
-            return
-    except Exception:
-        pass
+            return None
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        world.color = (0.22, 0.23, 0.26)
+        return f"world node setup failed ({type(exc).__name__}: {exc}); using flat world color"
     world.color = (0.22, 0.23, 0.26)
+    return None
+
+
+def _select_engine(scene):
+    """Pick a render engine Blender supports. Returns a warning text or None."""
+    for engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "CYCLES"):
+        try:
+            scene.render.engine = engine
+            return None
+        except TypeError:
+            continue
+    return f"no supported render engine found; using {scene.render.engine}"
+
+
+def _set_samples(scene, samples):
+    """Set render samples for the active engine. Returns a warning text or None."""
+    if scene.render.engine.startswith("BLENDER_EEVEE"):
+        try:
+            scene.eevee.taa_render_samples = samples
+        except (AttributeError, TypeError, ValueError) as exc:
+            return f"could not set EEVEE render samples ({type(exc).__name__}: {exc})"
+    elif scene.render.engine == "CYCLES":
+        scene.cycles.samples = samples
+        scene.cycles.device = "CPU"
+    return None
 
 
 def _add_sun(name, energy, rot_deg):
@@ -198,7 +225,10 @@ def render_views(out_dir, resolution, samples, stats):
     scene = bpy.context.scene
     os.makedirs(out_dir, exist_ok=True)
 
-    _setup_world()
+    notes = []
+    world_note = _setup_world()
+    if world_note:
+        notes.append(world_note)
     _add_sun("HarnessKey", 3.0, (50.0, 0.0, 35.0))
     _add_sun("HarnessFill", 1.0, (60.0, 0.0, -140.0))
 
@@ -232,20 +262,14 @@ def render_views(out_dir, resolution, samples, stats):
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGB"
 
-    for engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "CYCLES"):
-        try:
-            scene.render.engine = engine
-            break
-        except TypeError:
-            continue
-    if scene.render.engine.startswith("BLENDER_EEVEE"):
-        try:
-            scene.eevee.taa_render_samples = samples
-        except Exception:
-            pass
-    elif scene.render.engine == "CYCLES":
-        scene.cycles.samples = samples
-        scene.cycles.device = "CPU"
+    engine_note = _select_engine(scene)
+    if engine_note:
+        notes.append(engine_note)
+    samples_note = _set_samples(scene, samples)
+    if samples_note:
+        notes.append(samples_note)
+    if notes:
+        stats.setdefault("warnings", []).extend(notes)
 
     rendered = []
     for name, az_deg, el_deg in views:
@@ -279,6 +303,8 @@ def main():
     report = {
         "ok": False,
         "error": None,
+        "error_stage": None,
+        "error_type": None,
         "script": build_script,
         "seconds": 0.0,
         "renders": [],
@@ -287,19 +313,25 @@ def main():
         "warnings": [],
     }
     start = time.time()
+    stage = "build"
     try:
         bpy.ops.wm.read_factory_settings(use_empty=True)
         runpy.run_path(build_script, run_name="__main__")
+        stage = "analyze"
         report.update(analyze_scene())
         if report["objects"]:
+            stage = "render"
             renders_dir = os.path.join(out_dir, "renders")
             report["renders"] = render_views(renders_dir, resolution, samples, report)
+        stage = "save"
         blend_path = os.path.join(out_dir, "scene.blend")
         bpy.ops.wm.save_as_mainfile(filepath=blend_path)
         report["blend"] = blend_path
         report["ok"] = True
-    except Exception:
+    except Exception as exc:  # keep the report contract: any stage failure becomes report.json
         report["error"] = traceback.format_exc()
+        report["error_stage"] = stage
+        report["error_type"] = type(exc).__name__
 
     report["seconds"] = round(time.time() - start, 2)
     report_path = os.path.join(out_dir, "report.json")
