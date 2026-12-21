@@ -119,12 +119,14 @@ Both `run.py` and `loop.py` have a fast `--diagnose-only` mode. It runs Blender 
 
 ```sh
 python3 ai-loop/batch_preflight.py                          # all ai-loop/example_*.py
-python3 ai-loop/batch_preflight.py "my_models/*.py" --json --out ai-loop/out/preflight
+python3 ai-loop/batch_preflight.py "my_models/*.py" --jobs 4 --json --out ai-loop/out/preflight
 ```
 
-`batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. Exit code 0 when every script passes, 1 when one fails or nothing matched. `run.py` finds Blender via `--blender`, `BLENDER_BIN`, `Blender.app` next to `ai-loop/`, `/Applications/Blender.app` or `blender` in `PATH`.
+`batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. `--jobs N` checks up to N scripts at the same time (default 1) and keeps the input order in the summary. The JSON summary has `stage`, `ok`, `count`, `passed`, `jobs`, `failed` (script, failed checks, error when present) and one full result object per script. A timeout, broken JSON, missing interpreter (`OSError`) or an unexpected worker exception becomes a failed result for that script and does not stop the batch. Exit code 0 when every script passes, 1 when one fails or nothing matched. `run.py` finds Blender via `--blender`, `BLENDER_BIN`, `Blender.app` next to `ai-loop/`, `/Applications/Blender.app` or `blender` in `PATH`.
 
-`tests/test_batch_preflight.py` covers globs, timeouts, broken JSON, empty matches and exit codes with a mocked subprocess, plus one real Blender smoke test on `example_table.py` that is skipped when no Blender binary is found.
+`tests/test_batch_preflight.py` covers globs, timeouts, broken JSON, missing interpreters, worker exceptions, parallel `--jobs` (barrier test, mixed pass/fail/timeout, order preservation), CLI validation, empty matches and exit codes with a mocked subprocess, plus real Blender smoke tests on `example_table.py` and all four examples with `--jobs 4`; they are skipped when no Blender binary is found.
+
+CLI limits are validated in a shared `cli_util.py` (`require_positive`, `require_range`) used by `loop.py`, `from_text.py`, `run.py` and `batch_preflight.py`. The layout prompt block of `loop.py` sits in its own `format_layout_prompt(layout)` function.
 
 `tests/test_run.py` covers `run.py` itself: `find_blender` lookup order, `parse_report`, `print_summary`, `--diagnose-only`, timeout and error handling, and exit codes. Its real Blender test runs `loop.py --fixer rules` on an open, floating plane script and checks that round 2 passes and `final.py` also passes `run.py`; it is skipped when no Blender binary is found.
 

@@ -25,6 +25,7 @@ ROOT = os.path.dirname(HERE)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import cli_util  # noqa: E402
 import geometry_diag  # noqa: E402
 MARK_BEGIN = "===BLENDER_AI_REPORT_BEGIN==="
 MARK_END = "===BLENDER_AI_REPORT_END==="
@@ -56,10 +57,7 @@ def parse_report(output):
 
 def validate_args(args):
     """Reject out-of-range CLI values with a clear message."""
-    for name in ("res", "samples", "timeout"):
-        value = getattr(args, name)
-        if value <= 0:
-            raise SystemExit(f"--{name} must be greater than 0, got {value}.")
+    cli_util.require_positive(args, ("res", "samples", "timeout"))
 
 
 def print_summary(report, out_dir, script):
