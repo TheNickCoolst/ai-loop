@@ -418,3 +418,81 @@ def layout_warnings(
                 f"({item.get('volume')} m^3, {percent}% of the smaller part)"
             )
     return warnings
+
+
+PREFLIGHT_CHECKS = ("build", "on_ground", "upright", "connected", "overlaps")
+
+
+def preflight_report(report):
+    """Compact pre-flight verdict from a harness report, without any LLM or vision call.
+
+    Checks: build, on_ground, upright (inverted_support), connected
+    (floating_part) and overlaps (no deep overlap warning). Returns a small
+    JSON-friendly dict with the failed check names and the key layout facts.
+    """
+    report = report or {}
+    layout = report.get("layout") or {}
+    checks_in = report.get("checks") or {}
+    support = layout.get("support") or {}
+    floating = layout.get("floating_parts") or []
+    overlaps = layout.get("overlaps") or []
+
+    built = not report.get("error") and bool(report.get("objects") or checks_in.get("has_mesh"))
+    on_ground = bool(checks_in.get("on_ground", layout.get("on_ground", False)))
+    upright = bool(checks_in.get("upright", not support.get("inverted_support", False)))
+    connected = bool(checks_in.get("connected", not floating))
+    deep_overlaps = []
+    for item in overlaps:
+        if not isinstance(item, dict):
+            continue
+        if (
+            float(item.get("ratio", 0.0) or 0.0) >= DEFAULT_STRONG_OVERLAP_RATIO
+            and float(item.get("size_ratio", 1.0) or 1.0) <= DEFAULT_STRONG_OVERLAP_SIZE_RATIO
+        ):
+            deep_overlaps.append({
+                "a": item.get("a"),
+                "b": item.get("b"),
+                "ratio": item.get("ratio"),
+            })
+    checks = {
+        "build": built,
+        "on_ground": built and on_ground,
+        "upright": built and upright,
+        "connected": built and connected,
+        "overlaps": built and not deep_overlaps,
+    }
+    if not built:
+        failed = ["build"]
+    else:
+        failed = [name for name in PREFLIGHT_CHECKS if not checks[name]]
+    layout_facts = {
+        "z_min": layout.get("z_min"),
+        "z_max": layout.get("z_max"),
+        "on_ground": on_ground,
+        "upright": upright,
+        "connected": connected,
+        "floating_parts": [
+            {
+                "name": item.get("name"),
+                "gap": item.get("gap"),
+                "move": item.get("move"),
+            }
+            for item in floating[:8]
+            if isinstance(item, dict)
+        ],
+        "overlap_pairs": len(overlaps),
+        "deep_overlaps": deep_overlaps,
+    }
+    error = report.get("error")
+    if error:
+        error = str(error).strip().splitlines()[-1] if str(error).strip() else "build error"
+    return {
+        "stage": "preflight",
+        "ok": built and not failed,
+        "checks": checks,
+        "failed": failed,
+        "layout": layout_facts,
+        "warnings": layout_warnings(layout) if layout else [],
+        "error": error,
+        "dimensions": report.get("dimensions", []),
+    }

@@ -12,6 +12,7 @@ A small prototype for AI-built Blender models:
 ```sh
 python3 ai-loop/run.py ai-loop/example_mug.py
 python3 ai-loop/run.py path/to/model.py --out /tmp/mug --res 512 --samples 16
+python3 ai-loop/run.py path/to/model.py --diagnose-only   # compact pre-flight JSON only
 ```
 
 Output in `ai-loop/out/<script name>/`:
@@ -94,9 +95,28 @@ Exit code 0: a round passed all checks. Exit code 1: stopped without success.
 
 The original script is never changed.
 
+### Pre-flight check: `--diagnose-only`
+
+Both `run.py` and `loop.py` have a fast `--diagnose-only` mode. It runs Blender once and stops; no fixer, no LLM, no vision judge. It prints one compact JSON with the pre-flight checks and exits 0 (pass) or 1 (fail):
+
+```json
+{"stage": "preflight", "ok": true, "checks": {"build": true, "on_ground": true, "upright": true, "connected": true, "overlaps": true}, "failed": [], "layout": {"z_min": 0.0, "z_max": 0.98, "on_ground": true, "upright": true, "connected": true, "floating_parts": [], "overlap_pairs": 0, "deep_overlaps": []}, "warnings": [], "error": null, "dimensions": [1.0, 1.0, 0.98]}
+```
+
+- `build` — the script ran and created a mesh.
+- `on_ground` — the lowest point touches Z = 0.
+- `upright` — the model does not stand upside down (`inverted_support`).
+- `connected` — no part floats (`floating_part`); floating parts are listed with their `move` hint.
+- `overlaps` — no part is deeply buried in another part (same threshold as the overlap warning; the example mug handle passes). All overlapping pairs are counted in `overlap_pairs`.
+
+`loop.py --diagnose-only` copies the script to `ai-loop/out/<script name>-preflight/preflight/build.py`, writes `report.json` and the renders next to it, and prints the same JSON.
+
 ## Build from a text description
 
 `from_text.py` builds a model from a text description. It needs a language model.
+
+The vision judge (`judge.py`, used by `loop.py --judge-model` and `from_text.py`) gets the measured layout facts with the prompt when a report is available: `on_ground`, `upright`, `connected`, the floating parts with their move hint and the number of overlapping part pairs. The prompt says to trust these numbers over a guess from the image, so the judge does not claim a floating or upside-down model looks fine. `judge.py --report report.json` passes the layout facts on the command line.
+
 
 ```sh
 BLENDER_AI_LLM_URL=http://localhost:11434/v1 BLENDER_AI_LLM_MODEL=qwen2.5-coder \

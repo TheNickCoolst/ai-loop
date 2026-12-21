@@ -3,6 +3,10 @@
 
   python3 ai-loop/run.py ai-loop/example_mug.py
   python3 ai-loop/run.py path/to/model.py --out path/to/output --res 512 --samples 16
+  python3 ai-loop/run.py path/to/model.py --diagnose-only   # compact pre-flight JSON only
+
+--diagnose-only prints one compact JSON with the pre-flight checks (build,
+on_ground, upright, connected, overlaps). No LLM or vision call is made.
 
 Exit code 0: build script ran and the model passed the checks.
 Exit code 1: build script failed, or a check failed, or no report came back.
@@ -18,6 +22,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import geometry_diag  # noqa: E402
 MARK_BEGIN = "===BLENDER_AI_REPORT_BEGIN==="
 MARK_END = "===BLENDER_AI_REPORT_END==="
 
@@ -94,6 +102,8 @@ def main():
     parser.add_argument("--res", type=int, default=512, help="render width/height in pixels (default 512)")
     parser.add_argument("--samples", type=int, default=16, help="render samples (default 16)")
     parser.add_argument("--timeout", type=int, default=300, help="seconds before Blender is stopped (default 300)")
+    parser.add_argument("--diagnose-only", action="store_true",
+                        help="print only a compact pre-flight JSON (build, on_ground, upright, connected, overlaps)")
     args = parser.parse_args()
 
     script = os.path.abspath(args.script)
@@ -125,6 +135,12 @@ def main():
 
     with open(os.path.join(out_dir, "report.json"), "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2)
+    if args.diagnose_only:
+        summary = geometry_diag.preflight_report(report)
+        summary["script"] = script
+        summary["out_dir"] = out_dir
+        print(json.dumps(summary, indent=2))
+        return 0 if summary["ok"] else 1
     print_summary(report, out_dir, script)
     print(f"Wall time: {time.time() - start:.1f} s")
     if not report.get("ok") or report.get("error"):
