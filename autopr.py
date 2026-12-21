@@ -35,8 +35,6 @@ Exit code 1: the pipeline stopped before a green PR or the merge failed.
 """
 
 import argparse
-import json
-import math
 import os
 import re
 import subprocess
@@ -44,22 +42,13 @@ import sys
 import time
 from datetime import datetime
 
+import cli_util
+
+_json_safe = cli_util._json_safe
+_print_json_summary = cli_util.print_json
+
 FAIL_BUCKETS = ("fail", "cancel")
 OK_BUCKETS = ("pass", "skipping")
-
-
-def _json_safe(value):
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _print_json_summary(summary):
-    print(json.dumps(_json_safe(summary), indent=2, allow_nan=False), flush=True)
 
 
 def run(cmd, cwd, check=True):
@@ -97,8 +86,8 @@ def poll_checks(pr, timeout, poll, no_checks_wait):
         proc = gh(["pr", "checks", str(pr), "--json", "name,state,bucket"], None, check=False)
         raw = (proc.stdout or "").strip()
         try:
-            parsed = json.loads(raw) if raw else []
-        except json.JSONDecodeError:
+            parsed = cli_util.decode_json(raw) if raw else []
+        except ValueError:
             parsed = []
         checks = [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
         buckets = [c.get("bucket") or "pending" for c in checks]

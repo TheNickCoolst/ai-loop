@@ -20,6 +20,8 @@ import sys
 import urllib.error
 import urllib.request
 
+import cli_util
+
 VESSEL_WORDS = ("cup", "mug", "vase", "bowl", "bottle", "glass", "pot", "jug", "can", "tasse", "becher", "vase", "schüssel", "flasche", "glas", "topf", "kanne")
 
 JUDGE_PROMPT = """You are a strict 3D model reviewer. You see 4 renders of one 3D model from different angles (front, right, back, iso). You get a text description of what the model should be.
@@ -285,7 +287,9 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            data = json.loads(response.read(4_000_000).decode("utf-8", errors="replace"))
+            data = cli_util.decode_json(
+                response.read(4_000_000).decode("utf-8", errors="replace")
+            )
         reply = data["choices"][0]["message"]["content"]
         if not isinstance(reply, str):
             return {"error": "judge reply has no text"}
@@ -304,20 +308,16 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
 def read_report_file(path):
     """Read a report strictly as UTF-8 JSON object. Returns (data, None) or (None, error)."""
     try:
-        with open(path, "rb") as handle:
-            raw = handle.read()
+        data = cli_util.read_utf8_json(path, require_object=True)
     except OSError as exc:
         return None, f"could not read report: {exc}"
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        return None, f"report is not valid UTF-8: {exc}"
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        return None, f"report is not valid JSON: {exc}"
-    if not isinstance(data, dict):
-        return None, "report must be a JSON object"
+    except ValueError as exc:
+        message = str(exc)
+        if message.startswith("must be"):
+            return None, "report " + message
+        if message.startswith("contains non-finite"):
+            return None, "report " + message
+        return None, "report is " + message
     return data, None
 
 
@@ -346,7 +346,7 @@ def json_summary(*, description, renders_dir, model, verdict=None, error=None,
     }
     if verdict:
         summary["verdict"] = verdict
-    return summary
+    return cli_util._json_safe(summary)
 
 
 def main():
@@ -367,9 +367,9 @@ def main():
                 description=args.description, renders_dir=args.renders,
                 model=args.model, error=message, failed=failed,
             )
-            print(json.dumps(summary, indent=2))
+            cli_util.print_json(summary)
         else:
-            print(json.dumps({"error": message}, indent=2))
+            cli_util.print_json({"error": message})
         return 1
 
     layout = None
@@ -406,9 +406,9 @@ def main():
             description=args.description, renders_dir=args.renders, model=args.model,
             verdict=verdict, failed=failed, render_count=len(renders),
         )
-        print(json.dumps(summary, indent=2))
+        cli_util.print_json(summary)
     else:
-        print(json.dumps(verdict, indent=2))
+        cli_util.print_json(verdict)
     return 0 if verdict.get("error") is None else 1
 
 

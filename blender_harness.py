@@ -26,8 +26,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import cli_util  # noqa: E402
 import geometry_diag  # noqa: E402
 
+_json_safe = cli_util._json_safe
 MARK_BEGIN = "===BLENDER_AI_REPORT_BEGIN==="
 MARK_END = "===BLENDER_AI_REPORT_END==="
 
@@ -43,16 +45,6 @@ def _finite_or_none(value):
 def _finite_number(value, default=0.0):
     number = _finite_or_none(value)
     return default if number is None else number
-
-
-def _json_safe(value):
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
 
 
 def analyze_scene():

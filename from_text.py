@@ -21,8 +21,6 @@ are written to stderr.
 """
 
 import argparse
-import json
-import math
 import os
 import re
 import subprocess
@@ -31,7 +29,12 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import cli_util  # noqa: E402
 import loop  # noqa: E402
+
+_as_text = cli_util._as_text
+_json_safe = cli_util._json_safe
+_print_json = cli_util.print_json
 
 GENERATE_PROMPT = """Write a Blender Python (bpy) build script that creates this 3D model:
 
@@ -42,28 +45,6 @@ The script must create at least one mesh object. No cameras, no lights.
 It should look like the description: right proportions, the main parts, simple materials.
 Layout rules: Z is up and the ground plane is Z = 0. The model must stand on the ground (lowest point z_min = 0), the right way up (tabletop/seat at the top, legs/feet at the bottom), and every part must touch the ground or a grounded part (no part floats in the air).
 Answer with one fenced ```python code block that contains the complete script and nothing else."""
-
-
-def _as_text(value):
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, str):
-        return value
-    return ""
-
-
-def _json_safe(value):
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _print_json(payload):
-    print(json.dumps(_json_safe(payload), indent=2, allow_nan=False))
 
 
 def slugify(text):
@@ -95,8 +76,7 @@ def generate_script(description, cfg, target_size, attempts=3, log=None):
 def write_text_file(path, text):
     """Write a UTF-8 text file. Returns an error message, or None on success."""
     try:
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        cli_util.write_utf8_text(path, text)
     except (OSError, UnicodeError, TypeError) as exc:
         return f"could not write {path}: {exc}"
     return None

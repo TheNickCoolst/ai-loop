@@ -10,6 +10,10 @@ lowest point (z_min) is 0, up to a small tolerance.
 
 import math
 
+import cli_util
+
+_json_safe = cli_util._json_safe
+
 DEFAULT_GROUND_TOL = 0.01
 DEFAULT_GROUND_TOL_RATIO = 0.02
 DEFAULT_MIN_OVERLAP_RATIO = 0.01
@@ -31,18 +35,6 @@ def _finite(value, default=0.0):
     except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
-
-
-def _json_safe(value):
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (str, int, bool)) or value is None:
-        return value
-    return str(value)
 
 
 def _bbox_value(vector, axis):

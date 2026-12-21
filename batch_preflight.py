@@ -16,14 +16,16 @@ no script matched, or a script could not be checked.
 
 import argparse
 import glob
-import json
-import math
 import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import cli_util
+
+_as_text = cli_util._as_text
+_json_safe = cli_util._json_safe
+_print_json = cli_util.print_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUN = os.path.join(HERE, "run.py")
@@ -32,42 +34,6 @@ RUN = os.path.join(HERE, "run.py")
 def validate_args(args):
     """Reject out-of-range CLI values with a clear message."""
     cli_util.require_positive(args, ("res", "samples", "timeout", "jobs"))
-
-
-def _as_text(value):
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, str):
-        return value
-    return ""
-
-
-def _reject_constant(token):
-    raise ValueError(f"non-finite JSON number: {token}")
-
-
-def _has_nonfinite(value):
-    if isinstance(value, float):
-        return not math.isfinite(value)
-    if isinstance(value, dict):
-        return any(_has_nonfinite(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_has_nonfinite(item) for item in value)
-    return False
-
-
-def _json_safe(value):
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _print_json(payload):
-    print(json.dumps(_json_safe(payload), indent=2, allow_nan=False))
 
 
 def find_scripts(patterns):
@@ -124,14 +90,14 @@ def preflight_script(script, out_dir, res=128, samples=4, timeout=300, blender=N
         raw_stdout = _as_text(proc.stdout)
     raw_stderr = _as_text(proc.stderr)
     try:
-        summary = json.loads(raw_stdout or "", parse_constant=_reject_constant)
-    except (json.JSONDecodeError, TypeError, ValueError):
+        summary = cli_util.decode_json(raw_stdout or "", require_object=True)
+    except ValueError as exc:
+        if "non-finite" in str(exc):
+            return _error_result(script, "no_json", "pre-flight output contains non-finite numbers")
+        if str(exc).startswith("must be a JSON object"):
+            return _error_result(script, "no_json", "pre-flight output was not a JSON object")
         tail = (raw_stdout + "\n" + raw_stderr).strip()[-400:]
         return _error_result(script, "no_json", tail)
-    if not isinstance(summary, dict):
-        return _error_result(script, "no_json", "pre-flight output was not a JSON object")
-    if _has_nonfinite(summary):
-        return _error_result(script, "no_json", "pre-flight output contains non-finite numbers")
     summary["script"] = script
     return _json_safe(summary)
 
