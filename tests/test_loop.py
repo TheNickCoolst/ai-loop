@@ -141,8 +141,39 @@ class RuleFixTests(unittest.TestCase):
         size_report = _report(dimensions=[0.2, 0.2, 0.2])
         second, _ = loop.rule_fix(first, size_report, 1.0)
         self.assertEqual(second.count(loop.RULE_BEGIN), 1)
-        self.assertNotIn("SOLIDIFY", second)
+        self.assertIn("SOLIDIFY", second)
         self.assertIn("_fix_target = 1.0", second)
+
+    def test_later_fix_keeps_earlier_fixes(self):
+        open_report = _report(checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True})
+        first, _ = loop.rule_fix(SCRIPT, open_report, 1.0)
+        # A later report where watertight passes again must not drop Solidify.
+        size_report = _report(dimensions=[0.2, 0.2, 0.2])
+        second, _ = loop.rule_fix(first, size_report, 1.0)
+        state = loop.read_rule_state(second)
+        self.assertTrue(state["solidify"])
+        self.assertTrue(state["scale"])
+        self.assertFalse(state["ground"])
+
+    def test_floating_moves_accumulate_across_fixes(self):
+        report = _report(
+            checks={"has_mesh": True, "watertight": True, "no_loose_vertices": True, "connected": False},
+            layout={
+                "floating_parts": [{
+                    "parts": ["Top.0"], "gap_vector": [0.0, 0.0, 0.2],
+                    "move": "move Top down by 0.200 m to touch Leg0",
+                }],
+                "shells": [{"name": "Top.0"}, {"name": "Leg0.1"}],
+            },
+            objects=["Top", "Leg0"], loose_parts=2,
+        )
+        first, _ = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIn("_fix_moves", first)
+        report2 = json.loads(json.dumps(report))
+        report2["layout"]["floating_parts"][0]["gap_vector"] = [0.0, 0.0, 0.05]
+        second, _ = loop.rule_fix(first, report2, 1.0)
+        state = loop.read_rule_state(second)
+        self.assertEqual(state["moves"], [[["Top"], [0.0, 0.0, -0.25]]])
 
 
 class EvaluatorTests(unittest.TestCase):

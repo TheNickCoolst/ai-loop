@@ -1,0 +1,455 @@
+"""Tests for run.py: Blender lookup, report parsing, summary, exit codes and errors.
+
+Most tests mock subprocess.run, so they need no Blender. The last class runs
+real Blender: loop.py --fixer rules must repair an open, floating plane script
+into a clean final.py that passes run.py.
+"""
+
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+
+def _load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+run = _load("ai_run_test_run", "run.py")
+loop = _load("ai_run_test_loop", "loop.py")
+
+SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+
+
+def _find_blender():
+    env = os.environ.get("BLENDER_BIN", "")
+    candidates = [
+        env,
+        "/Applications/Blender.app/Contents/MacOS/Blender",
+        os.path.join(os.path.dirname(ROOT), "Blender.app", "Contents", "MacOS", "Blender"),
+        shutil.which("blender") or "",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return ""
+
+
+BLENDER = _find_blender()
+
+FLOATING_OPEN_SCRIPT = """import bmesh
+import bpy
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+bm = bmesh.new()
+bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=0.3)
+bmesh.ops.translate(bm, vec=(0.0, 0.0, 1.3), verts=bm.verts[:])
+mesh = bpy.data.meshes.new("Plane")
+bm.to_mesh(mesh)
+bm.free()
+obj = bpy.data.objects.new("Plane", mesh)
+bpy.context.collection.objects.link(obj)
+"""
+
+
+def _harness_report(**overrides):
+    report = {
+        "ok": True,
+        "error": None,
+        "objects": ["Plate"],
+        "vertices": 8,
+        "faces": 6,
+        "triangles": 12,
+        "dimensions": [1.0, 1.0, 0.02],
+        "materials": 0,
+        "loose_parts": 1,
+        "non_manifold_edges": 0,
+        "boundary_edges": 0,
+        "checks": {"has_mesh": True, "watertight": True, "no_loose_vertices": True,
+                   "on_ground": True, "upright": True, "connected": True},
+        "layout": {
+            "z_min": 0.0, "z_max": 0.02, "on_ground": True,
+            "below_ground": False, "floating": False,
+            "overlaps": [], "floating_parts": [],
+            "support": {"inverted_support": False},
+        },
+        "warnings": [],
+        "renders": ["/tmp/renders/front.png"],
+        "blend": "/tmp/scene.blend",
+        "seconds": 1.2,
+    }
+    report.update(overrides)
+    return report
+
+
+def _output(report):
+    return "noise\n" + run.MARK_BEGIN + "\n" + json.dumps(report) + "\n" + run.MARK_END + "\nnoise\n"
+
+
+class FindBlenderTests(unittest.TestCase):
+    def test_explicit_path_wins(self):
+        with mock.patch("os.path.exists", side_effect=lambda path: path == "/custom/blender"):
+            self.assertEqual(run.find_blender("/custom/blender"), "/custom/blender")
+
+    def test_missing_explicit_path_falls_back_to_env(self):
+        def exists(path):
+            return path == "/env/blender"
+
+        with mock.patch.dict(os.environ, {"BLENDER_BIN": "/env/blender"}, clear=False), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch("os.path.exists", side_effect=exists):
+            self.assertEqual(run.find_blender("/missing/blender"), "/env/blender")
+
+    def test_project_blender_app_is_before_applications(self):
+        local_app = os.path.join(run.ROOT, "Blender.app", "Contents", "MacOS", "Blender")
+        candidates = {local_app, "/Applications/Blender.app/Contents/MacOS/Blender"}
+
+        with mock.patch.dict(os.environ, {"BLENDER_BIN": ""}, clear=False), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch("os.path.exists", side_effect=lambda path: path in candidates):
+            self.assertEqual(run.find_blender(""), local_app)
+
+    def test_path_lookup_is_last_resort(self):
+        with mock.patch.dict(os.environ, {"BLENDER_BIN": ""}, clear=False), \
+             mock.patch("shutil.which", return_value="/opt/bin/blender"), \
+             mock.patch("os.path.exists", side_effect=lambda path: path == "/opt/bin/blender"):
+            self.assertEqual(run.find_blender(""), "/opt/bin/blender")
+
+    def test_no_blender_raises_system_exit(self):
+        with mock.patch.dict(os.environ, {"BLENDER_BIN": ""}, clear=False), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch("os.path.exists", return_value=False), \
+             self.assertRaises(SystemExit) as caught:
+            run.find_blender("")
+        self.assertIn("Blender not found", str(caught.exception))
+
+
+class ParseReportTests(unittest.TestCase):
+    def test_reads_json_between_markers(self):
+        report = {"ok": True, "checks": {"watertight": True}}
+        text = "Blender log\n" + run.MARK_BEGIN + "\n" + json.dumps(report) + "\n" + run.MARK_END + "\nmore log"
+        self.assertEqual(run.parse_report(text), report)
+
+    def test_noise_before_and_after_markers_is_ignored(self):
+        report = {"ok": False, "error": "Traceback"}
+        self.assertEqual(run.parse_report(_output(report)), report)
+
+    def test_missing_markers(self):
+        self.assertIsNone(run.parse_report("just log output"))
+        self.assertIsNone(run.parse_report(run.MARK_BEGIN + '{"ok": true}'))
+        self.assertIsNone(run.parse_report('{"ok": true}' + run.MARK_END))
+
+    def test_broken_json_between_markers(self):
+        self.assertIsNone(run.parse_report(run.MARK_BEGIN + "\n{\"ok\": true,\n" + run.MARK_END))
+
+    def test_empty_between_markers(self):
+        self.assertIsNone(run.parse_report(run.MARK_BEGIN + "\n" + run.MARK_END))
+
+    def test_escaped_braces_and_unicode_survive(self):
+        report = {"ok": True, "error": None, "warnings": ["Größe: 1 m {ok}"]}
+        raw = run.MARK_BEGIN + "\n" + json.dumps(report, ensure_ascii=False) + "\n" + run.MARK_END
+        self.assertEqual(run.parse_report(raw), report)
+
+
+class PrintSummaryTests(unittest.TestCase):
+    def _summary(self, report):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            run.print_summary(report, "/tmp/out", "/tmp/model.py")
+        return out.getvalue()
+
+    def test_passing_report_prints_ok(self):
+        text = self._summary(_harness_report())
+        self.assertIn("Build: /tmp/model.py", text)
+        self.assertIn("objects:    1 (Plate)", text)
+        self.assertIn("dimensions: 1.000 x 1.000 x 40.000 m".replace("40.000", "0.020"), text)
+        self.assertIn("manifold:   yes", text)
+        self.assertIn("on ground: yes", text)
+        self.assertIn("renders:    1 -> /tmp/out/renders", text)
+        self.assertIn("time:       1.2 s", text)
+        self.assertIn("  OK", text)
+
+    def test_failed_check_prints_fail_and_list(self):
+        report = _harness_report(
+            non_manifold_edges=4,
+            checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True,
+                    "on_ground": True, "upright": True, "connected": True},
+        )
+        text = self._summary(report)
+        self.assertIn("manifold:   NO (non-manifold edges: 4, boundary: 0)", text)
+        self.assertIn("failed checks: watertight", text)
+        self.assertIn("  FAIL", text)
+        self.assertNotIn("  OK", text)
+
+    def test_layout_flags_upside_down_floating_and_overlap_counts(self):
+        report = _harness_report(layout={
+            "z_min": 0.2, "z_max": 0.8, "on_ground": False,
+            "overlaps": [{"a": "A", "b": "B"}],
+            "floating_parts": [{"name": "Top.0"}],
+            "support": {"inverted_support": True},
+        })
+        text = self._summary(report)
+        self.assertIn("on ground: NO (UPSIDE DOWN)", text)
+        self.assertIn("overlapping part pairs: 1", text)
+        self.assertIn("floating parts: 1", text)
+
+    def test_warnings_are_printed(self):
+        report = _harness_report(warnings=["model floats 0.500 m above the ground plane"])
+        text = self._summary(report)
+        self.assertIn("warning:    model floats 0.500 m above the ground plane", text)
+
+    def test_error_report_prints_last_error_lines_and_fail(self):
+        error = "\n".join(f"line {index}" for index in range(20)) + "\nRuntimeError: boom"
+        text = self._summary(_harness_report(error=error, ok=False, objects=[]))
+        self.assertIn("ERROR: the build script failed:", text)
+        self.assertIn("RuntimeError: boom", text)
+        self.assertIn("line 19", text)
+        self.assertNotIn("line 7", text)
+        self.assertIn("  FAIL", text)
+        self.assertNotIn("objects:", text)
+
+
+class MainTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.script = os.path.join(self.tmp.name, "model.py")
+        with open(self.script, "w", encoding="utf-8") as handle:
+            handle.write(SCRIPT)
+        self.out = os.path.join(self.tmp.name, "out")
+
+    def _run(self, argv, *, report=None, stdout="", stderr="", returncode=0, side_effect=None):
+        if side_effect is None:
+            stdout = _output(report) if report is not None else stdout
+        fake = mock.Mock(stdout=stdout, stderr=stderr, returncode=returncode)
+        patched = mock.patch.object(run.subprocess, "run", side_effect=side_effect, return_value=fake)
+        with patched as fake_run, \
+             mock.patch.object(run, "find_blender", return_value="/bin/blender"), \
+             mock.patch.object(run.sys, "argv", ["run.py"] + argv), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            try:
+                code = run.main()
+            except SystemExit as exc:
+                code = exc
+        return code, out.getvalue(), err.getvalue(), fake_run
+
+    def test_success_returns_zero_writes_report_and_builds_command(self):
+        report = _harness_report()
+        code, out, _, fake_run = self._run(
+            [self.script, "--out", self.out, "--res", "64", "--samples", "2", "--timeout", "90"],
+            report=report,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("  OK", out)
+        with open(os.path.join(self.out, "report.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), report)
+        cmd, kwargs = fake_run.call_args
+        cmd = cmd[0]
+        self.assertEqual(cmd[0], "/bin/blender")
+        self.assertIn("--background", cmd)
+        self.assertIn("--factory-startup", cmd)
+        self.assertEqual(cmd[cmd.index("--python") + 1], os.path.join(run.HERE, "blender_harness.py"))
+        separator = cmd.index("--")
+        self.assertEqual(cmd[separator + 1:], [self.script, self.out, "64", "2"])
+        self.assertEqual(kwargs["timeout"], 90)
+
+    def test_failed_check_returns_one_and_keeps_report(self):
+        report = _harness_report(
+            checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True,
+                    "on_ground": True, "upright": True, "connected": True},
+        )
+        code, out, _, _ = self._run([self.script, "--out", self.out], report=report)
+        self.assertEqual(code, 1)
+        self.assertIn("failed checks: watertight", out)
+        self.assertTrue(os.path.exists(os.path.join(self.out, "report.json")))
+
+    def test_report_not_ok_returns_one(self):
+        code, _, _, _ = self._run([self.script, "--out", self.out],
+                                  report=_harness_report(ok=False))
+        self.assertEqual(code, 1)
+
+    def test_report_with_error_returns_one(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out],
+            report=_harness_report(ok=False, error="Traceback\nRuntimeError: boom"),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("RuntimeError: boom", out)
+
+    def test_no_report_prints_output_tail_and_returns_one(self):
+        code, out, err, _ = self._run(
+            [self.script, "--out", self.out],
+            stdout="Blender crashed hard", stderr="Segmentation fault", returncode=139,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Blender crashed hard", err)
+        self.assertIn("Segmentation fault", err)
+        self.assertIn("FAIL: no report from Blender", out)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "report.json")))
+
+    def test_broken_report_json_returns_one(self):
+        code, out, err, _ = self._run(
+            [self.script, "--out", self.out],
+            stdout=run.MARK_BEGIN + "\n{broken\n" + run.MARK_END,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: no report from Blender", out)
+
+    def test_timeout_is_reported_and_returns_one(self):
+        exc = subprocess.TimeoutExpired(cmd="blender", timeout=5, output="partial log", stderr="some err")
+        code, out, err, fake_run = self._run(
+            [self.script, "--out", self.out, "--timeout", "5"], side_effect=exc,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("partial log", err)
+        self.assertIn("FAIL: no report from Blender", out)
+        self.assertEqual(fake_run.call_args[1]["timeout"], 5)
+
+    def test_diagnose_only_prints_preflight_json_and_returns_zero(self):
+        report = _harness_report()
+        code, out, _, _ = self._run([self.script, "--out", self.out, "--diagnose-only"], report=report)
+        self.assertEqual(code, 0)
+        summary = json.loads(out)
+        self.assertEqual(summary["stage"], "preflight")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertEqual(summary["script"], self.script)
+        self.assertEqual(summary["out_dir"], self.out)
+        self.assertTrue(os.path.exists(os.path.join(self.out, "report.json")))
+
+    def test_diagnose_only_failure_returns_one_with_failed_check(self):
+        report = _harness_report(
+            checks={"has_mesh": True, "watertight": True, "no_loose_vertices": True,
+                    "on_ground": False, "upright": True, "connected": True},
+            layout={"z_min": -0.2, "z_max": 0.6, "on_ground": False,
+                    "below_ground": True, "floating": False,
+                    "overlaps": [], "floating_parts": [],
+                    "support": {"inverted_support": False}},
+        )
+        code, out, _, _ = self._run([self.script, "--out", self.out, "--diagnose-only"], report=report)
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["on_ground"])
+
+    def test_diagnose_only_build_error_returns_one(self):
+        report = {"ok": False, "error": "RuntimeError: boom", "objects": [], "checks": {},
+                  "warnings": [], "layout": {}, "dimensions": []}
+        code, out, _, _ = self._run([self.script, "--out", self.out, "--diagnose-only"], report=report)
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["build"])
+        self.assertEqual(summary["error"], "RuntimeError: boom")
+
+    def test_missing_script_file_raises_system_exit(self):
+        missing = os.path.join(self.tmp.name, "nope.py")
+        code, _, _, fake_run = self._run([missing, "--out", self.out])
+        self.assertIsInstance(code, SystemExit)
+        self.assertIn("build script not found", str(code))
+        fake_run.assert_not_called()
+
+    def test_missing_blender_raises_system_exit(self):
+        with mock.patch.object(run, "find_blender", side_effect=SystemExit("Blender not found.")), \
+             mock.patch.object(run.sys, "argv", ["run.py", self.script, "--out", self.out]):
+            with self.assertRaises(SystemExit):
+                run.main()
+
+    def test_default_out_dir_uses_script_stem(self):
+        fake = mock.Mock(stdout=_output(_harness_report()), stderr="", returncode=0)
+        with mock.patch.object(run, "find_blender", return_value="/bin/blender"), \
+             mock.patch.object(run.subprocess, "run", return_value=fake), \
+             mock.patch.object(run, "HERE", self.tmp.name), \
+             mock.patch.object(run.sys, "argv", ["run.py", self.script]), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            code = run.main()
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "out", "model", "report.json")))
+
+
+@unittest.skipUnless(BLENDER, "Blender binary not found")
+class RealBlenderRepairTest(unittest.TestCase):
+    """Real Blender: rules fixer repairs an open, floating plane to a clean final.py."""
+
+    def test_loop_repairs_floating_open_script_and_final_passes_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            start = os.path.join(tmp, "floating_plane.py")
+            with open(start, "w", encoding="utf-8") as handle:
+                handle.write(FLOATING_OPEN_SCRIPT)
+            out_dir = os.path.join(tmp, "loop")
+
+            argv = [
+                "loop.py", start, "--out", out_dir, "--fixer", "rules",
+                "--max-rounds", "4", "--res", "64", "--samples", "2", "--timeout", "180",
+            ]
+            env = dict(os.environ, BLENDER_BIN=BLENDER)
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(loop.sys, "argv", argv), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                code = loop.main()
+            log = out.getvalue()
+
+            self.assertEqual(code, 0, log)
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertEqual(history["stop_reason"], "all checks passed")
+            self.assertEqual(len(history["rounds"]), 2)
+            first, second = history["rounds"]
+            self.assertFalse(first["passed"])
+            self.assertFalse(first["checks"]["watertight"])
+            self.assertFalse(first["checks"]["on_ground"])
+            self.assertTrue(second["passed"])
+            self.assertTrue(all(second["checks"].values()))
+            self.assertIn("Round 1/4: FAIL (watertight, on_ground)", log)
+            self.assertIn("Round 2/4: PASS", log)
+
+            with open(os.path.join(out_dir, "round_2", "report.json"), encoding="utf-8") as handle:
+                report = json.load(handle)
+            self.assertTrue(report["ok"])
+            self.assertIsNone(report["error"])
+            self.assertTrue(all(report["checks"].values()))
+            self.assertAlmostEqual(report["layout"]["z_min"], 0.0, places=3)
+            self.assertTrue(report["layout"]["on_ground"])
+
+            final_path = os.path.join(out_dir, "final.py")
+            with open(final_path, encoding="utf-8") as handle:
+                final_text = handle.read()
+            self.assertIn(loop.RULE_BEGIN, final_text)
+            self.assertIn("SOLIDIFY", final_text)
+            self.assertIn(loop.RULE_STATE_PREFIX, final_text)
+            with open(os.path.join(out_dir, "round_2", "build.py"), encoding="utf-8") as handle:
+                self.assertEqual(final_text, handle.read())
+            with open(start, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), FLOATING_OPEN_SCRIPT)
+
+            final_out = os.path.join(tmp, "final_run")
+            proc = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "run.py"), final_path,
+                 "--out", final_out, "--blender", BLENDER,
+                 "--res", "64", "--samples", "2", "--timeout", "180"],
+                capture_output=True, text=True, timeout=240,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(os.path.join(final_out, "report.json"), encoding="utf-8") as handle:
+                final_report = json.load(handle)
+            self.assertTrue(final_report["ok"])
+            self.assertTrue(all(final_report["checks"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
