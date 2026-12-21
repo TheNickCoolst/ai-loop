@@ -425,10 +425,10 @@ def main():
         summary = geometry_diag.preflight_report(report)
         summary["script"] = script
         summary["out_dir"] = out_dir
+        summary["blender_returncode"] = returncode
         if returncode not in (0, None):
             summary["ok"] = False
             summary["failed"] = list(summary.get("failed") or []) + ["blender_exit"]
-            summary["blender_returncode"] = returncode
         _print_json(summary)
         return 0 if summary["ok"] else 1
 

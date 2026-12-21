@@ -157,6 +157,22 @@ Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw
 
 `tests/test_cli_validation.py` covers CLI bounds: `--max-rounds`, `--timeout`, `--res`, `--samples` and `--target-size` must be greater than 0, and `--min-score` must be between 1 and 10 in `loop.py` and `from_text.py`; `run.py` checks `--res`, `--samples` and `--timeout`. Invalid values stop with a clear message before Blender, the model or the network is used.
 
+## JSON output contract
+
+Every CLI tool has a `--json` mode. Stdout contains exactly one strict JSON object (no `NaN`/`Infinity`, no extra text); progress lines go to stderr. The tables below are the contract and are checked by `tests/test_json_contract.py` against real CLI output without Blender. Values may be `null` when a field has no value; the listed keys are always present for that output.
+
+| Tool | Output | Keys |
+| --- | --- | --- |
+| `run.py` | `run` | `stage`, `script`, `out_dir`, `ok`, `failed`, `checks`, `error`, `error_stage`, `error_type`, `warnings`, `layout`, `renders`, `blender_returncode`, `seconds` |
+| `run.py` | `preflight (run.py)` | `stage`, `script`, `out_dir`, `ok`, `checks`, `failed`, `layout`, `warnings`, `error`, `dimensions`, `blender_returncode` |
+| `loop.py` | `loop` | `stage`, `script`, `out_dir`, `fixer`, `judge_model`, `ok`, `passed`, `stop_reason`, `rounds`, `failed`, `checks`, `warnings`, `final_script`, `history`, `error`, `message` |
+| `loop.py` | `preflight (loop.py)` | `stage`, `script`, `out_dir`, `ok`, `checks`, `failed`, `layout`, `warnings`, `error`, `dimensions`, `blender_returncode` |
+| `from_text.py` | `from_text` | `stage`, `description`, `out_dir`, `model`, `judge_model`, `start_script`, `loop_returncode`, `ok`, `failed`, `error`, `message` |
+| `judge.py` | `judge (no verdict)` | `stage`, `ok`, `description`, `renders_dir`, `render_count`, `model`, `failed`, `error`, `message`, `matches`, `score`, `problems`, `fix` |
+| `judge.py` | `judge (with verdict)` | `stage`, `ok`, `description`, `renders_dir`, `render_count`, `model`, `failed`, `error`, `message`, `matches`, `score`, `problems`, `fix`, `verdict` |
+| `batch_preflight.py` | `batch_preflight` | `stage`, `ok`, `count`, `passed`, `jobs`, `failed`, `scripts` |
+| `batch_preflight.py` | `batch_preflight (error)` | `stage`, `ok`, `count`, `passed`, `jobs`, `failed`, `scripts`, `error` |
+
 ## Build from a text description
 
 `from_text.py` builds a model from a text description. It needs a language model. The first prompt asks for a correct layout (stands on Z = 0, right way up, no floating part). The repair loop passes the measured layout facts and the vision judge to every round: `tests/test_e2e.py` runs this full cycle against a local fake OpenAI server (text LLM + vision judge, Blender mocked) from a broken layout in round 1 to a passing model in round 2.
