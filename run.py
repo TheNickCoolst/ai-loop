@@ -66,8 +66,10 @@ def print_summary(report, out_dir, script):
     if layout:
         ground = "yes" if layout.get("on_ground") else "NO"
         overlaps = len(layout.get("overlaps") or [])
+        support = layout.get("support") or {}
+        upside_down = " (UPSIDE DOWN)" if support.get("inverted_support") else ""
         print(f"  layout:     z_min={layout.get('z_min', 0):.3f} m, z_max={layout.get('z_max', 0):.3f} m, "
-              f"on ground: {ground}, overlapping part pairs: {overlaps}")
+              f"on ground: {ground}{upside_down}, overlapping part pairs: {overlaps}")
     for warning in report.get("warnings", []):
         print(f"  warning:    {warning}")
     renders = report.get("renders", [])

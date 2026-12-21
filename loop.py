@@ -90,6 +90,7 @@ Placing and moving parts - use the simplest way, one object per part:
 - Create the part at the origin in bmesh, convert to a mesh, make the object, then set obj.location = (x, y, z), obj.rotation_euler = (rx, ry, rz), obj.scale = (sx, sy, sz). Example table: top object at (0, 0, 0.75), four leg objects at (+0.4, +0.4, 0.35), (+0.4, -0.4, 0.35), (-0.4, +0.4, 0.35), (-0.4, -0.4, 0.35). Join later with bpy.ops.object.join if you want one object.
 - World space, not guesswork: Z is up and the ground plane is Z = 0. The model must stand ON the ground: its lowest point z_min must be 0 (a few millimeters of tolerance). No part may go below z = 0 and the model must not float above the floor.
 - Place parts with numbers: legs go from z = 0 up to the underside of the tabletop (leg z max = top z min). The tabletop sits ON TOP of the legs, never below them. Parts that need to hold together should touch or overlap a little, not sit inside each other or far apart.
+- Orientation check: a table, desk, chair, stool, shelf or bench has its big flat part (top, seat) at the TOP and small legs/feet at the BOTTOM. The total footprint area of parts in the lowest 15% of the height must be much smaller than in the highest 15%. Never put the tabletop at the bottom with the legs pointing up.
 - If you must transform vertices inside bmesh, use only these exact calls:
   bmesh.ops.translate(bm, vec=(x, y, z), verts=bm.verts[:])   # returns None: do not index or reassign the result
   bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts[:])
@@ -303,6 +304,23 @@ def llm_fix(script_text, report, cfg, task="", history=None):
             )
         else:
             layout_lines.append("- OK: the lowest point touches the ground plane (z_min is 0).")
+        support = layout.get("support") or {}
+        if support.get("inverted_support"):
+            band = int(round(100.0 * float(support.get("band_fraction", 0.15))))
+            layout_lines.append(
+                f"- BAD (inverted_support): the model stands UPSIDE DOWN. The lowest {band}% of the height "
+                f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
+                f"the highest {band}% only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
+                "A table or chair has its big flat part (tabletop, seat) at the TOP and four small legs/feet at the BOTTOM. "
+                "Turn the model the right way up: legs go from z_min = 0 up to the underside of the tabletop, "
+                "and the tabletop is the highest part (its z_max = overall z_max)."
+            )
+        elif support.get("evaluated"):
+            layout_lines.append(
+                f"- Orientation OK: bottom {support.get('band_fraction')} band footprint area "
+                f"{support.get('bottom_area')} m^2, top band {support.get('top_area')} m^2 "
+                "(small supports at the bottom, big flat part at the top)."
+            )
         overlaps = layout.get("overlaps") or []
         if overlaps:
             layout_lines.append(
@@ -422,7 +440,10 @@ def signature(report):
         "checks": report.get("checks", {}),
         "warnings": report.get("warnings", []),
         "dims": report.get("dimensions", []),
-        "layout": {key: (report.get("layout") or {}).get(key) for key in ("z_min", "z_max", "on_ground")},
+        "layout": {
+            key: (report.get("layout") or {}).get(key) for key in ("z_min", "z_max", "on_ground")
+        },
+        "support_inverted": ((report.get("layout") or {}).get("support") or {}).get("inverted_support"),
     }, sort_keys=True)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -444,8 +465,10 @@ def print_round(index, total, report, fix_desc=None, fix_reason=None, verdict=No
         print(f"  warning: {warning}", flush=True)
     layout = report.get("layout") or {}
     if layout:
+        support = layout.get("support") or {}
+        upright = "" if not support.get("inverted_support") else ", upright: NO (inverted_support)"
         print(f"  layout: z_min={layout.get('z_min', 0):.3f} m, z_max={layout.get('z_max', 0):.3f} m, "
-              f"on ground: {'yes' if layout.get('on_ground') else 'NO'}, "
+              f"on ground: {'yes' if layout.get('on_ground') else 'NO'}{upright}, "
               f"overlapping part pairs: {len(layout.get('overlaps') or [])}", flush=True)
     if report.get("error"):
         for line in report["error"].strip().splitlines()[-4:]:
