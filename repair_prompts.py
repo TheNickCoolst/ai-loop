@@ -1,6 +1,7 @@
 """Prompts for the LLM repair loop: system rules, layout facts and user prompt."""
 
 import json
+import math
 
 SYSTEM_PROMPT = """You write or repair a Blender Python (bpy) build script that creates a 3D model.
 
@@ -54,79 +55,138 @@ For cups, mugs and vases, the body must be hollow: start from create_cone with c
 Answer with one fenced ```python code block that contains the complete new script and nothing else."""
 
 
+def _finite(value, default=None):
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _fmt(value):
+    """Format a scalar for a prompt; non-finite or bad values become 'unknown'."""
+    if isinstance(value, str):
+        if value.strip().lower() in ("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+            return "unknown"
+        return value
+    if _finite(value) is None:
+        return "unknown"
+    return str(value)
+
+
+def _number(value, default=0.0):
+    number = _finite(value)
+    return default if number is None else number
+
+
+def _clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def _box_text(value):
+    if not isinstance(value, (list, tuple)):
+        return "unknown, unknown, unknown"
+    items = list(value[:3]) + [None] * (3 - len(value[:3]))
+    return ", ".join(_fmt(item) for item in items)
+
+
+def _json_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def format_layout_prompt(layout):
     """Text block with measured layout facts for the LLM repair prompt ('' if none)."""
-    if not layout:
+    if not isinstance(layout, dict) or not layout:
         return ""
     lines = [
         "World-space layout measured by the harness after the last run "
         "(Z is up, ground plane is Z = 0, all numbers in meters):",
-        f"- lowest point z_min = {layout.get('z_min')} m, highest point z_max = {layout.get('z_max')} m, "
-        f"height = {layout.get('height')} m, ground tolerance = {layout.get('ground_tolerance')} m",
+        f"- lowest point z_min = {_fmt(layout.get('z_min'))} m, highest point z_max = {_fmt(layout.get('z_max'))} m, "
+        f"height = {_fmt(layout.get('height'))} m, ground tolerance = {_fmt(layout.get('ground_tolerance'))} m",
     ]
     if layout.get("below_ground"):
-        gap = abs(float(layout.get("z_min") or 0.0))
+        gap = abs(_number(layout.get("z_min"), 0.0))
         lines.append(
             f"- BAD: the model goes {gap:.3f} m BELOW the ground plane. "
             f"Move every part UP by +{gap:.3f} m (add {gap:.3f} to every z position)."
         )
     elif layout.get("floating"):
-        gap = float(layout.get("z_min") or 0.0)
+        gap = _number(layout.get("z_min"), 0.0)
         lines.append(
             f"- BAD: the model floats {gap:.3f} m ABOVE the ground plane. "
             f"Move every part DOWN by {gap:.3f} m (subtract {gap:.3f} from every z position)."
         )
     else:
         lines.append("- OK: the lowest point touches the ground plane (z_min is 0).")
-    support = layout.get("support") or {}
+    support = layout.get("support") if isinstance(layout.get("support"), dict) else {}
     if support.get("inverted_support"):
-        band = int(round(100.0 * float(support.get("band_fraction", 0.15))))
+        band_fraction = _clamp(_number(support.get("band_fraction", 0.15), 0.15), 0.0, 1.0)
+        band = int(round(100.0 * band_fraction))
         lines.append(
             f"- BAD (inverted_support): the model stands UPSIDE DOWN. The lowest {band}% of the height "
-            f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
-            f"the highest {band}% only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
+            f"has {_fmt(support.get('bottom_area'))} m^2 footprint area ({_fmt(support.get('bottom_parts'))} parts), "
+            f"the highest {band}% only {_fmt(support.get('top_area'))} m^2 ({_fmt(support.get('top_parts'))} parts). "
             "A table or chair has its big flat part (tabletop, seat) at the TOP and four small legs/feet at the BOTTOM. "
             "Turn the model the right way up: legs go from z_min = 0 up to the underside of the tabletop, "
             "and the tabletop is the highest part (its z_max = overall z_max)."
         )
     elif support.get("evaluated"):
         lines.append(
-            f"- Orientation OK: bottom {support.get('band_fraction')} band footprint area "
-            f"{support.get('bottom_area')} m^2, top band {support.get('top_area')} m^2 "
+            f"- Orientation OK: bottom {_fmt(support.get('band_fraction'))} band footprint area "
+            f"{_fmt(support.get('bottom_area'))} m^2, top band {_fmt(support.get('top_area'))} m^2 "
             "(small supports at the bottom, big flat part at the top)."
         )
-    floating_parts = layout.get("floating_parts") or []
+    floating_raw = layout.get("floating_parts") if isinstance(layout.get("floating_parts"), list) else []
+    floating_parts = [item for item in floating_raw if isinstance(item, dict)]
+    connectivity = layout.get("connectivity") if isinstance(layout.get("connectivity"), dict) else {}
     if floating_parts:
         lines.append(
             "- BAD (floating_part): these parts touch neither the ground nor a grounded part "
             "(bounding-box contact is checked with a small tolerance):"
         )
         for item in floating_parts[:6]:
+            raw_vector = item.get("gap_vector") if isinstance(item.get("gap_vector"), (list, tuple)) else []
+            vector_text = ", ".join(_fmt(value) for value in raw_vector[:3])
+            if not vector_text:
+                vector_text = "unknown"
+            move_text = item.get("move")
             lines.append(
-                f"  * {item.get('name')}: gap {item.get('gap')} m to {item.get('toward')} (gap vector "
-                f"{item.get('gap_vector')}). Fix: {item.get('move')}."
+                f"  * {_fmt(item.get('name'))}: gap {_fmt(item.get('gap'))} m to {_fmt(item.get('toward'))} "
+                f"(gap vector [{vector_text}]). Fix: {_fmt(move_text) if move_text not in (None, '') else 'unknown'}."
             )
-    elif layout.get("connectivity", {}).get("evaluated"):
+    elif connectivity.get("evaluated"):
         lines.append("- Connectivity OK: every part touches the ground or a part that is grounded.")
-    overlaps = layout.get("overlaps") or []
+    overlaps_raw = layout.get("overlaps") if isinstance(layout.get("overlaps"), list) else []
+    overlaps = [item for item in overlaps_raw if isinstance(item, dict)]
     if overlaps:
         lines.append("- Parts whose bounding boxes overlap (deep overlaps mean one part is hidden inside another):")
         for item in overlaps[:6]:
-            percent = int(round(100.0 * float(item.get("ratio", 0.0))))
+            ratio = _clamp(_number(item.get("ratio", 0.0), 0.0), 0.0, 1.0)
+            percent = int(round(100.0 * ratio))
             lines.append(
-                f"  * {item.get('a')} and {item.get('b')}: overlap volume {item.get('volume')} m^3 "
+                f"  * {_fmt(item.get('a'))} and {_fmt(item.get('b'))}: overlap volume {_fmt(item.get('volume'))} m^3 "
                 f"({percent}% of the smaller part)"
             )
     else:
         lines.append("- No two parts overlap.")
-    shells = layout.get("shells") or []
+    shells_raw = layout.get("shells") if isinstance(layout.get("shells"), list) else []
+    shells = [shell for shell in shells_raw if isinstance(shell, dict)]
     if shells:
         lines.append("- World-space bounding box of each part (min x, y, z / max x, y, z):")
         for shell in shells[:12]:
-            mn = shell.get("bbox_min") or [0, 0, 0]
-            mx = shell.get("bbox_max") or [0, 0, 0]
             lines.append(
-                f"  * {shell.get('name')}: min=({mn[0]}, {mn[1]}, {mn[2]}) max=({mx[0]}, {mx[1]}, {mx[2]})"
+                f"  * {_fmt(shell.get('name'))}: min=({_box_text(shell.get('bbox_min'))}) "
+                f"max=({_box_text(shell.get('bbox_max'))})"
             )
         lines.append(
             "Use these numbers instead of guessing. Check every part: a tabletop must sit ON TOP of the legs "
@@ -137,37 +197,61 @@ def format_layout_prompt(layout):
 
 def build_user_prompt(script_text, report, task="", history=None):
     """Build the user prompt for one LLM repair call."""
+    if not isinstance(report, dict):
+        report = {}
+    if not isinstance(script_text, str):
+        script_text = "" if script_text is None else str(script_text)
+    task_text = "" if task is None else str(task)
+    history_items = []
+    if isinstance(history, (list, tuple)):
+        history_items = [str(item) for item in history[-6:]]
     user_blocks = []
-    if task:
-        user_blocks.append("Task the model must match: " + task)
-    if history:
+    if task_text:
+        user_blocks.append("Task the model must match: " + task_text)
+    if history_items:
         user_blocks.append(
             "Earlier attempts in this loop failed like this. Do not repeat these mistakes:\n"
-            + "\n".join(f"- {item}" for item in history[-6:])
+            + "\n".join(f"- {item}" for item in history_items)
         )
     verdict = report.get("judge")
-    if verdict and not verdict.get("error"):
+    if isinstance(verdict, dict) and not verdict.get("error"):
+        problems_raw = verdict.get("problems")
+        if isinstance(problems_raw, (list, tuple)):
+            problems = [str(item) for item in problems_raw] or ["none"]
+        elif problems_raw:
+            problems = [str(problems_raw)]
+        else:
+            problems = ["none"]
+        score_text = _fmt(verdict.get("score")) if verdict.get("score") is not None else "unknown"
+        fix_hint = verdict.get("fix")
         user_blocks.append(
             "A vision judge looked at the 4 renders of the last version and compared them with the task. "
-            f"It says the model does NOT match the task (score {verdict.get('score')}/10).\n"
-            "Problems: " + "; ".join(verdict.get("problems") or ["none"]) + "\n"
-            "Fix hint: " + (verdict.get("fix") or "none")
+            f"It says the model does NOT match the task (score {score_text}/10).\n"
+            "Problems: " + "; ".join(problems) + "\n"
+            "Fix hint: " + (str(fix_hint) if fix_hint else "none")
         )
-    layout_block = format_layout_prompt(report.get("layout") or {})
+    layout = report.get("layout")
+    layout_block = format_layout_prompt(layout) if isinstance(layout, dict) else ""
     if layout_block:
         user_blocks.append(layout_block)
+    raw_checks = report.get("checks")
+    checks = raw_checks if isinstance(raw_checks, dict) else {}
+    report_keys = (
+        "error", "warnings", "dimensions", "objects", "vertices", "faces",
+        "non_manifold_edges", "boundary_edges", "loose_vertices",
+        "degenerate_faces", "loose_parts", "layout", "checks",
+    )
+    report_safe = _json_safe({key: report.get(key) for key in report_keys})
+    renders_raw = report.get("renders")
+    if isinstance(renders_raw, (list, tuple)):
+        renders = [str(item) for item in renders_raw] or ["none"]
+    else:
+        renders = ["none"]
     user_blocks += [
-        "Checks that must pass: " + json.dumps(report.get("checks", {})),
+        "Checks that must pass: " + json.dumps(_json_safe(checks), allow_nan=False),
         "Report from the last run:",
-        json.dumps(
-            {key: report.get(key) for key in (
-                "error", "warnings", "dimensions", "objects", "vertices", "faces",
-                "non_manifold_edges", "boundary_edges", "loose_vertices",
-                "degenerate_faces", "loose_parts", "layout", "checks",
-            )},
-            indent=2,
-        ),
-        "Renders (for your information, not shown here): " + ", ".join(report.get("renders", []) or ["none"]),
+        json.dumps(report_safe, indent=2, allow_nan=False),
+        "Renders (for your information, not shown here): " + ", ".join(renders),
         "Current build script:",
         "```python\n" + script_text.rstrip() + "\n```",
         "Write the complete corrected build script.",

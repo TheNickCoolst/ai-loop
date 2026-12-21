@@ -12,9 +12,13 @@ NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError
 
 def extract_code(text, exclude=None):
     """Take the Python code out of a model reply. A block equal to `exclude` is ignored."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        text = str(text)
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, re.S)
     blocks = [block.strip() for block in blocks if block.strip()]
-    if exclude:
+    if exclude and isinstance(exclude, str):
         wanted = exclude.strip()
         different = [block for block in blocks if block != wanted]
         if different:
@@ -32,13 +36,20 @@ def extract_code(text, exclude=None):
 
 def chat_completion(cfg, system_prompt, user_prompt, *, temperature=0.1, max_tokens=4000):
     """One chat completion call. Returns the reply text or raises RuntimeError."""
-    if not isinstance(cfg, dict) or not cfg.get("url") or not cfg.get("model"):
+    url_value = cfg.get("url") if isinstance(cfg, dict) else None
+    model_value = cfg.get("model") if isinstance(cfg, dict) else None
+    if (not isinstance(url_value, str) or not url_value.strip()
+            or not isinstance(model_value, str) or not model_value.strip()):
         raise RuntimeError("LLM config needs a url and a model")
-    url = cfg["url"].rstrip("/")
+    if not isinstance(system_prompt, str) or not system_prompt.strip():
+        raise RuntimeError("system prompt is empty or not text")
+    if not isinstance(user_prompt, str) or not user_prompt.strip():
+        raise RuntimeError("user prompt is empty or not text")
+    url = url_value.strip().rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     payload = {
-        "model": cfg["model"],
+        "model": model_value.strip(),
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},

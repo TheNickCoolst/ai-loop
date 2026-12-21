@@ -11,6 +11,7 @@ Used by loop.py / from_text.py (--judge-model) and usable on its own:
 
 import argparse
 import base64
+import http.client
 import json
 import math
 import os
@@ -82,9 +83,15 @@ def layout_facts_prompt(layout):
     lines = [
         "Measured geometry facts from the build check (measured on the real mesh; trust these numbers more than your guess from the image):",
     ]
-    if isinstance(facts.get("z_min"), (int, float)) and isinstance(facts.get("z_max"), (int, float)):
+    z_min = facts.get("z_min")
+    z_max = facts.get("z_max")
+    if (
+        isinstance(z_min, (int, float)) and not isinstance(z_min, bool)
+        and isinstance(z_max, (int, float)) and not isinstance(z_max, bool)
+        and math.isfinite(z_min) and math.isfinite(z_max)
+    ):
         lines.append(
-            f"- lowest point z_min = {facts['z_min']} m, highest point z_max = {facts['z_max']} m (the model must stand on z = 0)"
+            f"- lowest point z_min = {z_min} m, highest point z_max = {z_max} m (the model must stand on z = 0)"
         )
     if facts["on_ground"]:
         lines.append("- on_ground: yes (the lowest point touches the floor)")
@@ -123,7 +130,7 @@ def judge_prompt_for(description, layout=None):
     layout report). They go into the system prompt so the judge does not guess
     ground contact, orientation or floating parts from the images.
     """
-    text = (description or "").lower()
+    text = str(description or "").lower()
     if any(word in text for word in VESSEL_WORDS):
         prompt = JUDGE_PROMPT + "\nFor this object: the body must be open at the top and hollow inside."
     else:
@@ -237,7 +244,14 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
     """
     if not render_paths:
         return {"error": "no renders to judge"}
-    endpoint = url.rstrip("/")
+    try:
+        render_paths = list(render_paths)
+    except TypeError:
+        return {"error": "render paths must be a list of files"}
+    if not isinstance(url, str) or not url.strip() or not isinstance(model, str) or not model.strip():
+        return {"error": "judge needs a url and a model"}
+    description = str(description or "")
+    endpoint = url.strip().rstrip("/")
     if not endpoint.endswith("/chat/completions"):
         endpoint += "/chat/completions"
     for raw_path in render_paths:
@@ -246,7 +260,7 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
         except TypeError as exc:
             return {"error": f"could not read render: {exc}"}
     content = [
-        {"type": "text", "text": "Description of the 3D model:\n" + description + "\n\nRenders in order: " + ", ".join(os.path.basename(p) for p in render_paths)},
+        {"type": "text", "text": "Description of the 3D model:\n" + description + "\n\nRenders in order: " + ", ".join(os.path.basename(os.fspath(p)) for p in render_paths)},
     ]
     for path in render_paths:
         try:
@@ -275,16 +289,64 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
         reply = data["choices"][0]["message"]["content"]
         if not isinstance(reply, str):
             return {"error": "judge reply has no text"}
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError) as exc:
         return {"error": f"judge endpoint failed: {exc}"}
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         return {"error": f"could not read judge reply: {exc}"}
     verdict = parse_verdict(reply)
     if verdict is None:
         return {"error": "judge reply had no JSON verdict: " + reply[:200]}
-    verdict["model"] = model
+    verdict["model"] = model.strip()
     verdict["error"] = None
     return verdict
+
+
+def read_report_file(path):
+    """Read a report strictly as UTF-8 JSON object. Returns (data, None) or (None, error)."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        return None, f"could not read report: {exc}"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, f"report is not valid UTF-8: {exc}"
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return None, f"report is not valid JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, "report must be a JSON object"
+    return data, None
+
+
+def json_summary(*, description, renders_dir, model, verdict=None, error=None,
+                 failed=(), render_count=0):
+    """Build the clean JSON summary printed by --json."""
+    verdict = verdict if isinstance(verdict, dict) else {}
+    failed = list(failed or [])
+    if error is None and verdict.get("error"):
+        error = str(verdict["error"])
+    ok = error is None
+    summary = {
+        "stage": "judge",
+        "ok": ok,
+        "description": description,
+        "renders_dir": renders_dir,
+        "render_count": render_count,
+        "model": model or None,
+        "failed": failed,
+        "error": error,
+        "message": "PASS" if ok else (error or "FAIL"),
+        "matches": verdict.get("matches"),
+        "score": verdict.get("score"),
+        "problems": verdict.get("problems") if isinstance(verdict.get("problems"), list) else [],
+        "fix": verdict.get("fix") if isinstance(verdict.get("fix"), str) else "",
+    }
+    if verdict:
+        summary["verdict"] = verdict
+    return summary
 
 
 def main():
@@ -295,18 +357,58 @@ def main():
     parser.add_argument("--model", default=os.environ.get("BLENDER_AI_VISION_MODEL", ""))
     parser.add_argument("--key", default=os.environ.get("BLENDER_AI_VISION_KEY", ""))
     parser.add_argument("--report", default="", help="optional report.json; its layout facts go into the judge prompt")
+    parser.add_argument("--json", action="store_true",
+                        help="print one clean JSON summary on stdout; errors stay valid JSON with exit 1")
     args = parser.parse_args()
+
+    def fail(message, failed=()):
+        if args.json:
+            summary = json_summary(
+                description=args.description, renders_dir=args.renders,
+                model=args.model, error=message, failed=failed,
+            )
+            print(json.dumps(summary, indent=2))
+        else:
+            print(json.dumps({"error": message}, indent=2))
+        return 1
+
     layout = None
     if args.report:
-        with open(args.report, encoding="utf-8") as handle:
-            data = json.load(handle)
-        layout = data.get("layout") if isinstance(data, dict) and isinstance(data.get("layout"), dict) else data
+        data, error = read_report_file(args.report)
+        if error:
+            return fail(error, ["report"])
+        if "layout" in data:
+            layout_value = data.get("layout")
+            if isinstance(layout_value, dict):
+                layout = layout_value
+            elif layout_value is not None:
+                return fail("report field 'layout' must be a JSON object", ["report"])
+        else:
+            layout = data
     if not args.url or not args.model:
-        raise SystemExit("Set --url and --model (or BLENDER_AI_VISION_URL and BLENDER_AI_VISION_MODEL).")
-    renders = [os.path.join(args.renders, name + ".png") for name in ("front", "right", "back", "iso")]
-    renders = [path for path in renders if os.path.exists(path)]
+        return fail(
+            "Set --url and --model (or BLENDER_AI_VISION_URL and BLENDER_AI_VISION_MODEL).",
+            ["config"],
+        )
+    if not os.path.isdir(args.renders):
+        return fail(f"renders folder not found: {args.renders}", ["renders"])
+    expected = ["front.png", "right.png", "back.png", "iso.png"]
+    renders = [os.path.join(args.renders, name) for name in expected]
+    missing = [name for name, path in zip(expected, renders) if not os.path.isfile(path)]
+    if missing:
+        return fail("missing render files: " + ", ".join(missing), ["renders"])
     verdict = judge_renders(args.description, renders, args.url, args.model, args.key, layout=layout)
-    print(json.dumps(verdict, indent=2))
+    failed = []
+    if verdict.get("error"):
+        failed = ["renders"] if "render" in str(verdict["error"]).lower() else ["judge"]
+    if args.json:
+        summary = json_summary(
+            description=args.description, renders_dir=args.renders, model=args.model,
+            verdict=verdict, failed=failed, render_count=len(renders),
+        )
+        print(json.dumps(summary, indent=2))
+    else:
+        print(json.dumps(verdict, indent=2))
     return 0 if verdict.get("error") is None else 1
 
 
