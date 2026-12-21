@@ -685,13 +685,13 @@ class RealBlenderSmokeTest(unittest.TestCase):
             payload = json.loads(out.getvalue())
         self.assertEqual(code, 0, payload)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["count"], 5)
-        self.assertEqual(payload["passed"], 5)
+        self.assertEqual(payload["count"], 6)
+        self.assertEqual(payload["passed"], 6)
         self.assertEqual(payload["jobs"], 4)
         self.assertEqual(payload["failed"], [])
         names = {os.path.basename(item["script"]) for item in payload["scripts"]}
         self.assertEqual(names, {
-            "example_chair.py", "example_lamp.py", "example_mug.py",
+            "example_bookshelf.py", "example_chair.py", "example_lamp.py", "example_mug.py",
             "example_open_plate.py", "example_table.py",
         })
         for item in payload["scripts"]:

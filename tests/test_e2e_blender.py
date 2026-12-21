@@ -614,6 +614,139 @@ class RealBlenderTextToModelTests(unittest.TestCase):
             self.assertIn("import bmesh", prompt)
             self.assertIn("non-manifold", prompt)
 
+    def test_from_text_json_with_judge_and_judge_cli_with_real_blender(self):
+        self.server.text_replies = [
+            "Here is the first script:\n```python\n" + BROKEN_SCRIPT + "```\n",
+            "Here is the fixed script:\n```python\n" + FIXED_SCRIPT + "```\n",
+        ]
+        self.server.vision_replies = [GREEN_VERDICT]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "pipeline-out")
+            env = dict(
+                os.environ,
+                BLENDER_BIN=BLENDER,
+                BLENDER_AI_LLM_URL="",
+                BLENDER_AI_LLM_MODEL="",
+                BLENDER_AI_LLM_KEY="",
+                BLENDER_AI_VISION_URL="",
+                BLENDER_AI_VISION_MODEL="",
+                BLENDER_AI_VISION_KEY="",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "from_text.py"), DESCRIPTION,
+                    "--out", out_dir, "--max-rounds", "3",
+                    "--res", "64", "--samples", "2", "--timeout", "180",
+                    "--llm-url", self.llm_url, "--llm-model", "fake-text",
+                    "--llm-key", "test-key",
+                    "--judge-url", self.vision_url, "--judge-model", "fake-vision",
+                    "--judge-key", "judge-key", "--min-score", "7", "--json",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=360, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            json.dumps(summary, allow_nan=False)
+            self.assertEqual(summary["stage"], "from_text")
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["failed"], [])
+            self.assertIsNone(summary["error"])
+            self.assertEqual(summary["message"], "completed")
+            self.assertEqual(summary["description"], DESCRIPTION)
+            self.assertEqual(summary["model"], "fake-text")
+            self.assertEqual(summary["judge_model"], "fake-vision")
+            self.assertEqual(summary["loop_returncode"], 0)
+            self.assertEqual(summary["start_script"], os.path.join(out_dir, "start.py"))
+            self.assertIn("Vision judge: fake-vision", proc.stderr)
+            self.assertIn("Round 1/", proc.stderr)
+            self.assertIn("Result: PASS", proc.stderr)
+
+            with open(os.path.join(out_dir, "request.txt"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), DESCRIPTION + "\n")
+            with open(os.path.join(out_dir, "start.py"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), BROKEN_SCRIPT)
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertEqual(history["stop_reason"], "all checks passed and the vision judge agrees")
+            self.assertEqual(len(history["rounds"]), 2)
+            with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), FIXED_SCRIPT)
+
+            round_two = os.path.join(out_dir, "round_2")
+            renders_dir = os.path.join(round_two, "renders")
+            report_path = os.path.join(round_two, "report.json")
+            with open(report_path, encoding="utf-8") as handle:
+                second = json.load(handle)
+            self.assertTrue(second["ok"])
+            self.assertTrue(all(second["checks"].values()), second["checks"])
+            self.assertEqual(len(second["renders"]), 4)
+            render_bytes = set()
+            for path in second["renders"]:
+                self.assertTrue(path.startswith(renders_dir))
+                self.assertGreater(os.path.getsize(path), 0)
+                with open(path, "rb") as handle:
+                    raw = handle.read()
+                self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertTrue(raw.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"))
+                render_bytes.add(raw)
+            with open(os.path.join(round_two, "judge.json"), encoding="utf-8") as handle:
+                judged = json.load(handle)
+            self.assertTrue(judged["matches"])
+            self.assertEqual(judged["score"], 9)
+
+            judge_proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "judge.py"), DESCRIPTION, renders_dir,
+                    "--url", self.vision_url, "--model", "fake-vision", "--key", "judge-key",
+                    "--report", report_path, "--json",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=180, env=env,
+            )
+            self.assertEqual(judge_proc.returncode, 0, judge_proc.stderr)
+            judge_summary = json.loads(judge_proc.stdout)
+            json.dumps(judge_summary, allow_nan=False)
+            self.assertEqual(judge_summary["stage"], "judge")
+            self.assertTrue(judge_summary["ok"])
+            self.assertEqual(judge_summary["render_count"], 4)
+            self.assertEqual(judge_summary["model"], "fake-vision")
+            self.assertEqual(judge_summary["failed"], [])
+            self.assertTrue(judge_summary["matches"])
+            self.assertEqual(judge_summary["score"], 9)
+            self.assertIsNone(judge_summary["error"])
+
+            text_requests = self._text_requests()
+            self.assertEqual(len(text_requests), 2)
+            for request in text_requests:
+                json.dumps(request["body"], allow_nan=False)
+                self.assertEqual(request["headers"].get("Authorization"), "Bearer test-key")
+                self.assertEqual(request["body"]["model"], "fake-text")
+            self.assertIn("Current build script:", text_requests[1]["body"]["messages"][1]["content"])
+
+            vision_requests = self._vision_requests()
+            self.assertEqual(len(vision_requests), 2)
+            for request in vision_requests:
+                self.assertTrue(request["path"].endswith("/vision/chat/completions"))
+                self.assertEqual(request["headers"].get("Authorization"), "Bearer judge-key")
+                payload = request["body"]
+                json.dumps(payload, allow_nan=False)
+                self.assertEqual(payload["model"], "fake-vision")
+                system = payload["messages"][0]["content"]
+                self.assertIn("Measured geometry facts", system)
+                self.assertIn("on_ground: yes", system)
+                content = payload["messages"][1]["content"]
+                self.assertIn(DESCRIPTION, content[0]["text"])
+                images = [part for part in content if part.get("type") == "image_url"]
+                self.assertEqual(len(images), 4)
+                sent = set()
+                for part in images:
+                    url = part["image_url"]["url"]
+                    self.assertTrue(url.startswith("data:image/png;base64,"))
+                    raw = base64.b64decode(url.split(",", 1)[1])
+                    self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+                    sent.add(raw)
+                self.assertEqual(sent, render_bytes)
+
 
 @unittest.skipUnless(BLENDER, "Blender binary not found")
 class RealBlenderLoopDiagnoseOnlyTests(unittest.TestCase):
@@ -728,12 +861,12 @@ class RealBlenderLoopRepairE2ETests(unittest.TestCase):
         json.dumps(summary, allow_nan=False)
         self.assertEqual(summary["stage"], "batch_preflight")
         self.assertTrue(summary["ok"])
-        self.assertEqual(summary["count"], 5)
-        self.assertEqual(summary["passed"], 5)
+        self.assertEqual(summary["count"], 6)
+        self.assertEqual(summary["passed"], 6)
         self.assertEqual(summary["failed"], [])
         names = sorted(os.path.basename(item["script"]) for item in summary["scripts"])
         self.assertEqual(names, [
-            "example_chair.py", "example_lamp.py", "example_mug.py",
+            "example_bookshelf.py", "example_chair.py", "example_lamp.py", "example_mug.py",
             "example_open_plate.py", "example_table.py",
         ])
         for item in summary["scripts"]:
