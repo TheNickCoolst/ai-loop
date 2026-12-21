@@ -114,7 +114,7 @@ class HelpFlagConsistencyTests(unittest.TestCase):
 class ExampleConsistencyTests(unittest.TestCase):
     def test_examples_compile_and_stay_clean(self):
         paths = sorted(glob.glob(os.path.join(ROOT, "example_*.py")))
-        self.assertEqual(len(paths), 4, "expected four example_*.py scripts")
+        self.assertEqual(len(paths), 5, "expected five example_*.py scripts")
         readme = _read("README.md")
         for path in paths:
             name = os.path.basename(path)
