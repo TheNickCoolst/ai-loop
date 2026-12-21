@@ -15,6 +15,8 @@ python3 ai-loop/run.py path/to/model.py --out /tmp/mug --res 512 --samples 16
 python3 ai-loop/run.py path/to/model.py --diagnose-only   # compact pre-flight JSON only
 ```
 
+Example scripts: `example_mug.py`, `example_open_plate.py`, `example_table.py` and `example_chair.py`. The table (tabletop + four legs) and the chair (seat + four legs + backrest) are clean multi-part reference models: grounded, upright and connected, with no overlaps.
+
 Output in `ai-loop/out/<script name>/`:
 
 - `renders/front.png`, `right.png`, `back.png`, `iso.png`
@@ -71,6 +73,7 @@ Fixers (`--fixer auto|rules|llm`):
   - loose vertices or zero-area faces → cleans the mesh with bmesh.
   - wrong size → scales the model to `--target-size` (default 1.0 m).
   - model below or above the ground → moves all objects so the lowest point is at Z = 0.
+  - floating parts → moves whole objects by the measured gap vector (`floating_parts[].gap_vector`), e.g. the tabletop down by 0.20 m onto the legs. It only does this when every shell of the moved object belongs to the floating part; a part of a multi-shell object (a floating handle of a mug) is left for the LLM fixer.
   It cannot repair a script error, a scene without a mesh, or a wrong shape. Then the loop stops with a message.
 - `llm` — any OpenAI-compatible endpoint. The model gets the current script, the report JSON and the mesh rules, and returns a complete new script.
 
@@ -110,6 +113,15 @@ Both `run.py` and `loop.py` have a fast `--diagnose-only` mode. It runs Blender 
 - `overlaps` — no part is deeply buried in another part (same threshold as the overlap warning; the example mug handle passes). All overlapping pairs are counted in `overlap_pairs`.
 
 `loop.py --diagnose-only` copies the script to `ai-loop/out/<script name>-preflight/preflight/build.py`, writes `report.json` and the renders next to it, and prints the same JSON.
+
+### Batch pre-flight over all examples
+
+```sh
+python3 ai-loop/batch_preflight.py                          # all ai-loop/example_*.py
+python3 ai-loop/batch_preflight.py "my_models/*.py" --json --out ai-loop/out/preflight
+```
+
+`batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. Exit code 0 when every script passes, 1 when one fails or nothing matched.
 
 ## Build from a text description
 

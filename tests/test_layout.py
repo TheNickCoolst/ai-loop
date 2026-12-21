@@ -28,6 +28,7 @@ def _load(name, filename):
 
 loop = _load("ai_loop_loop_layout", "loop.py")
 run = _load("ai_loop_run_layout", "run.py")
+batch = _load("ai_loop_batch_layout", "batch_preflight.py")
 
 SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
 
@@ -703,7 +704,7 @@ class FloatingLoopTests(unittest.TestCase):
         same_checks = _report(layout=layout, checks=_report()["checks"])
         self.assertNotEqual(loop.signature(same_checks), loop.signature(_report()))
 
-    def test_rules_fixer_cannot_fix_floating_tabletop(self):
+    def test_rules_fixer_moves_floating_whole_object(self):
         shells = floating_table_shells()
         lo, hi = bbox_of(shells)
         layout = geometry_diag.diagnose(lo, hi, shells)
@@ -711,9 +712,163 @@ class FloatingLoopTests(unittest.TestCase):
             "has_mesh": True, "watertight": True, "no_loose_vertices": True,
             "on_ground": True, "upright": True, "connected": False,
         })
+        moves = loop.floating_obj_moves(report)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["objects"], ["Top"])
+        self.assertAlmostEqual(moves[0]["delta"][2], -0.2, places=3)
+        new_text, reason = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("move Top down by 0.200 m", reason)
+        self.assertIn("_o.location.z += _d[2]", new_text)
+        self.assertIn("['Top']", new_text)
+        # applying the fix a second time replaces the block instead of stacking it
+        again, _ = loop.rule_fix(new_text, report, 1.0)
+        self.assertEqual(again.count(loop.RULE_BEGIN), 1)
+        self.assertEqual(again.count("_fix_moves ="), 1)
+
+    def test_floating_moves_use_sideways_vector(self):
+        shells = [
+            shell("Cup.0", (-0.45, -0.45, 0.0), (0.45, 0.45, 1.0)),
+            shell("Handle.0", (0.6, -0.055, 0.4), (1.23, 0.055, 0.7)),
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        report = _report(layout=layout, objects=["Cup", "Handle"], loose_parts=2, checks=dict(ALL_OK, connected=False))
+        moves = loop.floating_obj_moves(report)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["objects"], ["Handle"])
+        self.assertAlmostEqual(moves[0]["delta"][0], -0.15, places=3)
+        self.assertAlmostEqual(moves[0]["delta"][2], 0.0, places=3)
+        self.assertIn("move Handle.0 in -X by 0.150 m to touch Cup.0", moves[0]["move"])
+        new_text, reason = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIsNotNone(new_text)
+        self.assertIn("in -X by 0.150 m", reason)
+        self.assertIn("_o.location.x += _d[0]", new_text)
+
+    def test_rules_fixer_refuses_part_of_multi_shell_object(self):
+        # handle floats, mug body is grounded, both are shells of one object
+        shells = floating_handle_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        report = _report(layout=layout, objects=["MugBody"], loose_parts=2,
+                         checks=dict(ALL_OK, connected=False))
+        self.assertEqual(loop.floating_obj_moves(report), [])
         new_text, reason = loop.rule_fix(SCRIPT, report, 1.0)
         self.assertIsNone(new_text)
-        self.assertIn("no rule matches", reason)
+        self.assertIn("cannot be moved by the rules fixer", reason)
+
+    def test_floating_moves_skipped_when_shell_list_is_truncated(self):
+        shells = floating_table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        report = _report(layout=layout, objects=["Top", "Leg0"], loose_parts=20,
+                         checks=dict(ALL_OK, connected=False))
+        self.assertEqual(loop.floating_obj_moves(report), [])
+
+    def test_no_moves_for_connected_model(self):
+        self.assertEqual(loop.floating_obj_moves(_report(checks=dict(ALL_OK))), [])
+
+
+class BatchPreflightTests(unittest.TestCase):
+    def _summary(self, ok, failed=()):
+        return json.dumps({
+            "stage": "preflight", "ok": ok, "failed": list(failed),
+            "checks": {}, "warnings": [], "layout": {},
+        })
+
+    def test_batch_all_ok_uses_own_out_folder_and_diagnose_only(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scripts = [os.path.join(tmp.name, "a.py"), os.path.join(tmp.name, "b.py")]
+        for script in scripts:
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write(SCRIPT)
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return mock.Mock(stdout=self._summary(True), stderr="", returncode=0)
+
+        with mock.patch.object(batch.subprocess, "run", side_effect=fake_run):
+            summary = batch.batch(scripts, os.path.join(tmp.name, "out"))
+        self.assertTrue(summary["stage"], "batch_preflight")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["count"], 2)
+        self.assertEqual(summary["passed"], 2)
+        self.assertEqual(summary["failed"], [])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--diagnose-only", calls[0])
+        self.assertIn(os.path.join(tmp.name, "out", "a"), calls[0])
+        self.assertIn(os.path.join(tmp.name, "out", "b"), calls[1])
+        json.dumps(summary)
+
+    def test_batch_lists_failed_script(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scripts = [os.path.join(tmp.name, "a.py"), os.path.join(tmp.name, "b.py")]
+        outputs = [self._summary(True), self._summary(False, ["connected"])]
+        with mock.patch.object(batch.subprocess, "run", side_effect=[
+            mock.Mock(stdout=out, stderr="", returncode=0) for out in outputs
+        ]):
+            summary = batch.batch(scripts, os.path.join(tmp.name, "out"))
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["passed"], 1)
+        self.assertEqual(summary["failed"], [{"script": scripts[1], "failed": ["connected"]}])
+
+    def test_batch_handles_output_without_json(self):
+        with mock.patch.object(batch.subprocess, "run",
+                               return_value=mock.Mock(stdout="FAIL: no report from Blender", stderr="", returncode=1)):
+            result = batch.preflight_script("x.py", "/tmp/x")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failed"], ["no_json"])
+        self.assertIn("no report", result["error"])
+
+    def test_main_exit_codes_and_human_output(self):
+        ok_summary = {"ok": True, "count": 1, "passed": 1, "failed": [],
+                      "scripts": [{"script": "example_table.py", "ok": True, "warnings": []}]}
+        with mock.patch.object(batch, "find_scripts", return_value=["example_table.py"]), \
+             mock.patch.object(batch, "batch", return_value=ok_summary), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = batch.main([])
+        self.assertEqual(code, 0)
+        self.assertIn("example_table.py: OK", out.getvalue())
+        self.assertIn("1/1 OK", out.getvalue())
+
+        bad_summary = {"ok": False, "count": 1, "passed": 0, "failed": [{"script": "x.py", "failed": ["connected"]}],
+                       "scripts": [{"script": "x.py", "ok": False, "failed": ["connected"], "warnings": ["floating_part: Top.0"]}]}
+        with mock.patch.object(batch, "find_scripts", return_value=["x.py"]), \
+             mock.patch.object(batch, "batch", return_value=bad_summary), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = batch.main([])
+        self.assertEqual(code, 1)
+        self.assertIn("x.py: FAIL (connected)", out.getvalue())
+        self.assertIn("warning: floating_part: Top.0", out.getvalue())
+        self.assertIn("0/1 OK", out.getvalue())
+
+    def test_main_with_json_flag_prints_full_summary(self):
+        payload = {"ok": True, "count": 1, "passed": 1, "failed": [], "scripts": [{"script": "x.py", "ok": True}]}
+        with mock.patch.object(batch, "find_scripts", return_value=["x.py"]), \
+             mock.patch.object(batch, "batch", return_value=payload), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = batch.main(["--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue()), payload)
+
+    def test_main_without_matching_scripts_fails(self):
+        with mock.patch.object(batch, "find_scripts", return_value=[]), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = batch.main([])
+        self.assertEqual(code, 1)
+        self.assertIn("no scripts found", out.getvalue())
+
+    def test_find_scripts_expands_glob_and_dedupes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("a.py", "b.py", "note.txt"):
+            with open(os.path.join(tmp.name, name), "w", encoding="utf-8") as handle:
+                handle.write("x = 1\n")
+        found = batch.find_scripts([os.path.join(tmp.name, "*.py"), os.path.join(tmp.name, "a.py")])
+        self.assertEqual(sorted(os.path.basename(path) for path in found), ["a.py", "b.py"])
 
 
 def _grounded_shells(shells, shift=0.5):
