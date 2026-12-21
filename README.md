@@ -121,7 +121,9 @@ python3 ai-loop/batch_preflight.py                          # all ai-loop/exampl
 python3 ai-loop/batch_preflight.py "my_models/*.py" --json --out ai-loop/out/preflight
 ```
 
-`batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. Exit code 0 when every script passes, 1 when one fails or nothing matched.
+`batch_preflight.py` runs every matched script through `run.py --diagnose-only` (one Blender run each, no LLM, no vision call), prints one line per script (`OK` or `FAIL (connected)`) plus the warnings, or the full JSON with `--json`. Exit code 0 when every script passes, 1 when one fails or nothing matched. `run.py` finds Blender via `--blender`, `BLENDER_BIN`, `Blender.app` next to `ai-loop/`, `/Applications/Blender.app` or `blender` in `PATH`.
+
+`tests/test_batch_preflight.py` covers globs, timeouts, broken JSON, empty matches and exit codes with a mocked subprocess, plus one real Blender smoke test on `example_table.py` that is skipped when no Blender binary is found.
 
 ## Build from a text description
 
