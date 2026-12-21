@@ -55,6 +55,10 @@ class SlugifyTests(unittest.TestCase):
                 self.assertRegex(slug, r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
                 self.assertLessEqual(len(slug), 40)
 
+    def test_non_text_input_becomes_model(self):
+        self.assertEqual(from_text.slugify(None), "model")
+        self.assertEqual(from_text.slugify(123), "123")
+
 
 class GenerateScriptTests(unittest.TestCase):
     def _run(self, replies, attempts=3):
@@ -149,6 +153,13 @@ class WriteTextFileTests(unittest.TestCase):
             error = from_text.write_text_file(folder, "x")
         self.assertIn("could not write", error)
         self.assertIn("as_dir", error)
+
+    def test_invalid_unicode_and_non_text_report_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.txt")
+            error = from_text.write_text_file(path, "bad \ud800 text")
+        self.assertIsNotNone(error)
+        self.assertIn("could not write", error)
 
 
 class MainTests(unittest.TestCase):
@@ -444,6 +455,75 @@ class MainTests(unittest.TestCase):
         self.assertIn("could not start loop.py: missing loop", summary["error"])
         self.assertEqual(summary["start_script"], os.path.join(self.out, "start.py"))
         self.assertIsNone(summary["loop_returncode"])
+
+    def test_json_invalid_args_and_validation_return_clean_json(self):
+        cases = [
+            (["--max-rounds", "0"], "--max-rounds"),
+            (["--res", "-1"], "--res"),
+            (["--samples", "0"], "--samples"),
+            (["--timeout", "0"], "--timeout"),
+            (["--target-size", "0"], "--target-size"),
+            (["--target-size", "nan"], "--target-size"),
+            (["--min-score", "11"], "--min-score"),
+            (["--max-rounds", "abc"], "invalid int value"),
+            (["--target-size", "abc"], "invalid float value"),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                rc, out, _, calls = self._run_json(self._json_argv(*extra))
+                self.assertEqual(rc, 1)
+                summary = json.loads(out)
+                self.assertEqual(summary["stage"], "from_text")
+                self.assertFalse(summary["ok"])
+                self.assertEqual(summary["failed"], ["config"])
+                self.assertIn(expected, summary["error"])
+                self.assertNotIn("cmd", calls)
+                self.assertNotIn("FAIL:", out)
+
+    def test_non_json_invalid_int_arg_exits_with_code_two(self):
+        argv = self._argv("a mug", "--llm-url", CFG["url"], "--llm-model", CFG["model"],
+                          "--max-rounds", "abc")
+        with mock.patch.object(from_text.sys, "argv", argv), \
+                mock.patch.object(from_text, "generate_script",
+                                  side_effect=AssertionError("must not call the model")), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                from_text.main()
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_json_loop_decode_and_subprocess_errors_are_clean(self):
+        cases = [
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte"),
+             "could not decode loop.py output"),
+            (ValueError("embedded null byte"), "could not start loop.py"),
+            (OSError("missing loop"), "could not start loop.py"),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=type(exc).__name__):
+                rc, out, err, _ = self._run_json(self._json_argv(), side_effect=exc)
+                self.assertEqual(rc, 1)
+                summary = json.loads(out)
+                self.assertFalse(summary["ok"])
+                self.assertEqual(summary["failed"], ["loop"])
+                self.assertIn(expected, summary["error"])
+                self.assertEqual(summary["start_script"], os.path.join(self.out, "start.py"))
+                self.assertIsNone(summary["loop_returncode"])
+                self.assertNotIn("FAIL:", out)
+                self.assertIn("FAIL:", err)
+
+    def test_json_non_utf8_loop_output_is_replaced_and_still_clean_json(self):
+        rc, out, err, _ = self._run_json(
+            self._json_argv(),
+            run_stdout=b"loop bad \xff output\n",
+            run_stderr=b"loop bad \xfe error\n",
+        )
+        self.assertEqual(rc, 0)
+        summary = json.loads(out)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertIn("\ufffd", err)
+        self.assertIn("loop bad", err)
+        self.assertNotIn("loop bad", out)
 
     def test_no_key_flags_when_no_key_anywhere(self):
         with mock.patch.object(from_text.loop, "chat_completion", return_value=GOOD_REPLY), \
