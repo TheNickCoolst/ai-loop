@@ -146,6 +146,7 @@ def analyze_scene():
         "no_loose_vertices": loose_verts == 0,
         "on_ground": bool(objs) and layout["on_ground"],
         "upright": bool(objs) and not layout["support"]["inverted_support"],
+        "connected": bool(objs) and not layout["floating_parts"],
     }
     return {
         "objects": names,

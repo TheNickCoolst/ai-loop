@@ -321,6 +321,21 @@ def llm_fix(script_text, report, cfg, task="", history=None):
                 f"{support.get('bottom_area')} m^2, top band {support.get('top_area')} m^2 "
                 "(small supports at the bottom, big flat part at the top)."
             )
+        floating_parts = layout.get("floating_parts") or []
+        if floating_parts:
+            layout_lines.append(
+                "- BAD (floating_part): these parts touch neither the ground nor a grounded part "
+                "(bounding-box contact is checked with a small tolerance):"
+            )
+            for item in floating_parts[:6]:
+                layout_lines.append(
+                    f"  * {item.get('name')}: gap {item.get('gap')} m to {item.get('toward')} (gap vector "
+                    f"{item.get('gap_vector')}). Fix: {item.get('move')}."
+                )
+        elif layout.get("connectivity", {}).get("evaluated"):
+            layout_lines.append(
+                "- Connectivity OK: every part touches the ground or a part that is grounded."
+            )
         overlaps = layout.get("overlaps") or []
         if overlaps:
             layout_lines.append(
@@ -444,6 +459,11 @@ def signature(report):
             key: (report.get("layout") or {}).get(key) for key in ("z_min", "z_max", "on_ground")
         },
         "support_inverted": ((report.get("layout") or {}).get("support") or {}).get("inverted_support"),
+        "floating_parts": sorted(
+            item.get("name", "")
+            for item in ((report.get("layout") or {}).get("floating_parts") or [])
+            if isinstance(item, dict)
+        ),
     }, sort_keys=True)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -467,8 +487,12 @@ def print_round(index, total, report, fix_desc=None, fix_reason=None, verdict=No
     if layout:
         support = layout.get("support") or {}
         upright = "" if not support.get("inverted_support") else ", upright: NO (inverted_support)"
+        floating = layout.get("floating_parts") or []
+        floating_note = "" if not floating else ", floating parts: NO (" + ", ".join(
+            str(item.get("name", "?")) for item in floating[:4]
+        ) + ")"
         print(f"  layout: z_min={layout.get('z_min', 0):.3f} m, z_max={layout.get('z_max', 0):.3f} m, "
-              f"on ground: {'yes' if layout.get('on_ground') else 'NO'}{upright}, "
+              f"on ground: {'yes' if layout.get('on_ground') else 'NO'}{upright}{floating_note}, "
               f"overlapping part pairs: {len(layout.get('overlaps') or [])}", flush=True)
     if report.get("error"):
         for line in report["error"].strip().splitlines()[-4:]:
