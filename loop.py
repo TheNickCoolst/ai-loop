@@ -46,6 +46,7 @@ Helper modules (re-exported here for existing callers):
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -79,12 +80,68 @@ from rules_fixer import (  # noqa: E402
 )
 
 RUN = os.path.join(HERE, "run.py")
+DEFAULT_KEEP_ROUNDS = 10
+ROUND_DIR_RE = re.compile(r"^round_(\d+)$")
 
 
 def validate_args(args):
     """Reject out-of-range CLI values with a clear message."""
     cli_util.require_positive(args, ("max_rounds", "timeout", "res", "samples", "target_size"))
+    if hasattr(args, "keep_rounds"):
+        cli_util.require_positive(args, ("keep_rounds",))
     cli_util.require_range(args, "min_score", 1, 10)
+
+
+def _round_dirs(out_dir):
+    entries = []
+    try:
+        names = os.listdir(out_dir)
+    except OSError:
+        return entries
+    for name in names:
+        match = ROUND_DIR_RE.match(name)
+        if not match:
+            continue
+        path = os.path.join(out_dir, name)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0.0
+        entries.append((mtime, int(match.group(1)), path))
+    entries.sort()
+    return entries
+
+
+def prune_round_dirs(out_dir, keep_rounds, protect=()):
+    """Delete the oldest round_* folders until at most keep_rounds remain.
+
+    Protected round numbers are never deleted. Returns the removed paths.
+    """
+    try:
+        keep = int(keep_rounds)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    if keep < 1:
+        return []
+    protected = set()
+    for value in protect or ():
+        try:
+            protected.add(int(value))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    entries = _round_dirs(out_dir)
+    remove_count = max(0, len(entries) - keep)
+    removable = [(index, path) for _mtime, index, path in entries if index not in protected]
+    removed = []
+    for _index, path in removable[:remove_count]:
+        try:
+            shutil.rmtree(path)
+            removed.append(path)
+        except OSError:
+            pass
+    return removed
 
 
 def read_text_file(path):
@@ -276,6 +333,8 @@ def main():
     parser.add_argument("script", help="Blender bpy build script to start from")
     parser.add_argument("--out", help="output folder (default: ai-loop/out/<script name>-loop)")
     parser.add_argument("--max-rounds", type=int, default=5, help="maximum Blender runs (default 5)")
+    parser.add_argument("--keep-rounds", "--keep", dest="keep_rounds", type=int, default=DEFAULT_KEEP_ROUNDS,
+                        help="maximum round folders kept in the output folder; oldest are removed (default 10)")
     parser.add_argument("--fixer", choices=("auto", "rules", "llm"), default="auto")
     parser.add_argument("--target-size", type=float, default=1.0, help="target largest dimension in meters (default 1.0)")
     parser.add_argument("--task", default="", help="text description of the model; passed to the LLM fixer so repairs keep the goal")
@@ -409,7 +468,10 @@ def main():
     last_judge_ok = True
     failure_error = None
 
+    last_round_index = None
     for round_index in range(1, args.max_rounds + 1):
+        prune_round_dirs(out_dir, args.keep_rounds)
+        last_round_index = round_index
         round_dir = os.path.join(out_dir, f"round_{round_index}")
         try:
             os.makedirs(round_dir, exist_ok=True)
@@ -565,6 +627,8 @@ def main():
                         stop_reason=stop_reason, rounds=history,
                         final_path=final_path, history_path=history_path)
 
+    if last_round_index is not None:
+        prune_round_dirs(out_dir, args.keep_rounds, protect={last_round_index})
     history_payload = {
         "fixer": fixer_name, "judge_model": judge_model or None,
         "min_score": args.min_score, "task": args.task or None,
