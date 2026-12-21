@@ -203,6 +203,7 @@ def diagnose_only(args, start_script):
             "dimensions": [],
             "script": start_script,
             "out_dir": out_dir,
+            "blender_returncode": None,
         }
         _print_json(summary)
         return 1
@@ -210,6 +211,7 @@ def diagnose_only(args, start_script):
     summary = geometry_diag.preflight_report(report)
     summary["script"] = start_script
     summary["out_dir"] = out_dir
+    summary["blender_returncode"] = None
     _print_json(summary)
     return 0 if summary["ok"] else 1
 
