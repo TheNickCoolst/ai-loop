@@ -347,6 +347,100 @@ class FakeOpenAITests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--judge-model") + 1], "fake-vision")
         self.assertEqual(cmd[cmd.index("--min-score") + 1], "8")
 
+    def test_broken_judge_reply_keeps_passing_round_with_judge_error(self):
+        clean = make_report(clean_table_shells(), ["Top", "Leg0", "Leg1", "Leg2", "Leg3"])
+        self.server.vision_replies = ["I am not sure what I see, sorry!"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "out")
+            start_script = os.path.join(tmp, "start.py")
+            with open(start_script, "w", encoding="utf-8") as handle:
+                handle.write(FIXED_SCRIPT)
+            exit_code, rounds = self._run_loop(out_dir, start_script, [clean])
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            judge_file = os.path.join(out_dir, "round_1", "judge.json")
+            self.assertTrue(os.path.exists(judge_file))
+            with open(judge_file, encoding="utf-8") as handle:
+                judge_data = json.load(handle)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(rounds, 1)
+        self.assertTrue(history["passed"])
+        self.assertEqual(history["stop_reason"], "all checks passed")
+        self.assertIn("no JSON verdict", history["rounds"][0]["judge"]["error"])
+        self.assertEqual(judge_data["error"], history["rounds"][0]["judge"]["error"])
+        self.assertEqual(len(self._text_requests()), 0)
+
+    def test_max_rounds_reached_stops_with_failure(self):
+        broken = make_report(broken_table_shells(), ["Top", "Leg0", "Leg1", "Leg2", "Leg3"])
+        self.server.text_replies = [
+            "```python\n" + FIXED_SCRIPT + "```",
+            "```python\n" + FIXED_SCRIPT_2 + "```",
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "out")
+            start_script = os.path.join(tmp, "start.py")
+            with open(start_script, "w", encoding="utf-8") as handle:
+                handle.write(BROKEN_SCRIPT)
+            # geometry stays broken, so the loop runs into --max-rounds 2
+            exit_code, rounds = self._run_loop(
+                out_dir, start_script, [broken, broken], "--max-rounds", "2"
+            )
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
+                final_script = handle.read()
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(rounds, 2)
+        self.assertFalse(history["passed"])
+        self.assertEqual(history["stop_reason"], "maximum rounds reached")
+        self.assertEqual(len(history["rounds"]), 2)
+        self.assertFalse(history["rounds"][0]["passed"])
+        self.assertFalse(history["rounds"][1]["passed"])
+        self.assertEqual(history["rounds"][0]["fix"], "LLM (fake-text) rewrote the script")
+        self.assertIsNone(history["rounds"][1]["fix"])
+        # fixer was asked only after round 1, not after the last round
+        self.assertEqual(len(self._text_requests()), 1)
+        self.assertEqual(final_script.strip(), FIXED_SCRIPT.strip())
+        self.assertEqual(len(self._vision_requests()), 0)
+
+    def test_invalid_python_from_llm_fixer_stops_with_reason(self):
+        broken = make_report(broken_table_shells(), ["Top", "Leg0", "Leg1", "Leg2", "Leg3"])
+        self.server.text_replies = [
+            "sorry, I cannot repair this script",
+            "```python\nnot valid python at all\n```",
+            "{\"matches\": true}",
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "out")
+            start_script = os.path.join(tmp, "start.py")
+            with open(start_script, "w", encoding="utf-8") as handle:
+                handle.write(BROKEN_SCRIPT)
+            exit_code, rounds = self._run_loop(out_dir, start_script, [broken, broken])
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
+                final_script = handle.read()
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(rounds, 1)
+        self.assertFalse(history["passed"])
+        self.assertEqual(history["stop_reason"], "the LLM reply had no new Python code")
+        self.assertEqual(len(history["rounds"]), 1)
+        self.assertIsNone(history["rounds"][0]["fix"])
+        self.assertEqual(history["rounds"][0]["stop"], "the LLM reply had no new Python code")
+        # llm_fix retried three times with a stricter reminder each time
+        requests = self._text_requests()
+        self.assertEqual(len(requests), 3)
+        last_prompt = requests[2]["body"]["messages"][1]["content"]
+        self.assertIn("not usable", last_prompt)
+        # the broken start script stays untouched
+        self.assertEqual(final_script.strip(), BROKEN_SCRIPT.strip())
+
     def test_from_text_generate_prompt_contains_layout_rules(self):
         self.assertIn("Layout rules", from_text.GENERATE_PROMPT)
         self.assertIn("no part floats", from_text.GENERATE_PROMPT)

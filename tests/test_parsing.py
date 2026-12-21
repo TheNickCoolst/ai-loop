@@ -117,6 +117,49 @@ class JudgeTests(unittest.TestCase):
         self.assertIsNone(judge.parse_verdict('{"something": 1}'))
         self.assertIsNone(judge.parse_verdict(""))
 
+    def test_parse_verdict_with_braces_in_strings(self):
+        reply = (
+            '{"matches": false, "score": 3, "problems": ["the fix says } not valid"], '
+            '"fix": "use {a: 1} and } signs, do not break"}'
+        )
+        verdict = judge.parse_verdict(reply)
+        self.assertIsNotNone(verdict)
+        self.assertFalse(verdict["matches"])
+        self.assertEqual(verdict["problems"], ["the fix says } not valid"])
+        self.assertEqual(verdict["fix"], "use {a: 1} and } signs, do not break")
+
+    def test_parse_verdict_with_nested_json_field(self):
+        reply = (
+            '{"details": {"parts": {"legs": 4}}, "matches": true, "score": 9, '
+            '"problems": [], "fix": ""}'
+        )
+        verdict = judge.parse_verdict(reply)
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict["matches"])
+        self.assertEqual(verdict["score"], 9)
+
+    def test_parse_verdict_inside_markdown_code_fence(self):
+        reply = (
+            "Here is my verdict:\n\n```json\n"
+            '{"matches": false, "score": 5, "problems": ["legs look thin"], "fix": "make legs wider"}\n'
+            "```\nThanks."
+        )
+        verdict = judge.parse_verdict(reply)
+        self.assertIsNotNone(verdict)
+        self.assertFalse(verdict["matches"])
+        self.assertEqual(verdict["score"], 5)
+        self.assertEqual(verdict["fix"], "make legs wider")
+
+    def test_parse_verdict_prefers_last_valid_and_skips_earlier_braces(self):
+        reply = (
+            "Note {not json} and {\"draft\": {\"x\": 1}}.\n"
+            '{"matches": true, "score": 7, "problems": [], "fix": ""}'
+        )
+        verdict = judge.parse_verdict(reply)
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict["matches"])
+        self.assertEqual(verdict["score"], 7)
+
     def test_prompt_for_vessel_asks_for_hollow(self):
         prompt = judge.judge_prompt_for("a ceramic mug with a handle")
         self.assertIn("must be open at the top and hollow inside", prompt)
