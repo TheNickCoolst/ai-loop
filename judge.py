@@ -24,6 +24,9 @@ import cli_util
 
 VESSEL_WORDS = ("cup", "mug", "vase", "bowl", "bottle", "glass", "pot", "jug", "can", "tasse", "becher", "vase", "schüssel", "flasche", "glas", "topf", "kanne")
 
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
 JUDGE_PROMPT = """You are a strict 3D model reviewer. You see 4 renders of one 3D model from different angles (front, right, back, iso). You get a text description of what the model should be.
 
 Check if the model matches the described object only:
@@ -145,7 +148,14 @@ def judge_prompt_for(description, layout=None):
 
 def _data_url(path):
     with open(path, "rb") as handle:
-        encoded = base64.b64encode(handle.read()).decode("ascii")
+        raw = handle.read()
+    if not raw:
+        raise ValueError(f"render file is empty: {path}")
+    if not raw.startswith(PNG_MAGIC):
+        raise ValueError(f"render file is not a PNG: {path}")
+    if b"IHDR" not in raw[8:33] or not raw.endswith(PNG_END):
+        raise ValueError(f"render PNG is damaged or truncated: {path}")
+    encoded = base64.b64encode(raw).decode("ascii")
     return "data:image/png;base64," + encoded
 
 
@@ -205,7 +215,7 @@ def parse_verdict(text):
     last valid object that has a "matches" key wins. As a fallback, fenced
     or raw JSON with trailing commas is accepted. Scores are clamped to 0..10.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
     decoder = json.JSONDecoder()
     verdict = None
@@ -283,7 +293,8 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
     if key:
         headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(
-        endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+        endpoint, data=json.dumps(payload, allow_nan=False).encode("utf-8"),
+        headers=headers, method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

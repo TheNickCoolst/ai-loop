@@ -12,6 +12,7 @@ import base64
 import importlib.util
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -86,6 +87,24 @@ mesh = bpy.data.meshes.new("Box")
 bm.to_mesh(mesh)
 bm.free()
 obj = bpy.data.objects.new("Box", mesh)
+bpy.context.collection.objects.link(obj)
+"""
+
+OPEN_BROKEN_SCRIPT = """import bmesh
+import bpy
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+
+bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=1.0)
+bmesh.ops.translate(bm, vec=(0.0, 0.0, 0.5), verts=bm.verts[:])
+bm.faces.ensure_lookup_table()
+bmesh.ops.delete(bm, geom=[bm.faces[0]], context='FACES')
+bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+mesh = bpy.data.meshes.new("OpenBox")
+bm.to_mesh(mesh)
+bm.free()
+obj = bpy.data.objects.new("OpenBox", mesh)
 bpy.context.collection.objects.link(obj)
 """
 
@@ -190,7 +209,7 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length))
-        self.server.requests.append({"path": self.path, "body": body})
+        self.server.requests.append({"path": self.path, "body": body, "headers": dict(self.headers)})
         if "vision" in self.path:
             queue = self.server.vision_replies
         else:
@@ -499,6 +518,101 @@ class RealBlenderTextToModelTests(unittest.TestCase):
             for path in third["renders"]:
                 with open(path, "rb") as handle:
                     self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
+
+    def test_loop_llm_repair_open_mesh_with_real_blender(self):
+        self.server.text_replies = [
+            "Here is the fixed script:\n```python\n" + FIXED_SCRIPT + "```\n",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            start_script = os.path.join(tmp, "open_box.py")
+            with open(start_script, "w", encoding="utf-8") as handle:
+                handle.write(OPEN_BROKEN_SCRIPT)
+            out_dir = os.path.join(tmp, "llm-loop-out")
+            env = dict(
+                os.environ,
+                BLENDER_BIN=BLENDER,
+                BLENDER_AI_VISION_MODEL="",
+                BLENDER_AI_VISION_URL="",
+                BLENDER_AI_VISION_KEY="",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "loop.py"), start_script,
+                    "--out", out_dir, "--fixer", "llm",
+                    "--llm-url", self.llm_url, "--llm-model", "fake-text",
+                    "--llm-key", "test-llm-key", "--max-rounds", "3",
+                    "--res", "64", "--samples", "2", "--timeout", "180", "--json",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=300, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            json.dumps(summary, allow_nan=False)
+            self.assertEqual(summary["stage"], "loop")
+            self.assertTrue(summary["ok"])
+            self.assertTrue(summary["passed"])
+            self.assertEqual(summary["fixer"], "llm")
+            self.assertEqual(summary["stop_reason"], "all checks passed")
+            self.assertEqual(summary["rounds"], 2)
+            self.assertEqual(summary["failed"], [])
+
+            with open(os.path.join(out_dir, "round_1", "report.json"), encoding="utf-8") as handle:
+                first = json.load(handle)
+            self.assertTrue(first["ok"])
+            self.assertIsNone(first["error"])
+            self.assertTrue(first["checks"]["has_mesh"])
+            self.assertFalse(first["checks"]["watertight"])
+            self.assertGreater(first["boundary_edges"], 0)
+            self.assertEqual(len(first["renders"]), 4)
+            for path in first["renders"]:
+                self.assertTrue(os.path.isfile(path))
+                self.assertGreater(os.path.getsize(path), 0)
+                with open(path, "rb") as handle:
+                    self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
+
+            with open(os.path.join(out_dir, "round_2", "report.json"), encoding="utf-8") as handle:
+                second = json.load(handle)
+            self.assertTrue(second["ok"])
+            self.assertTrue(all(second["checks"].values()), second["checks"])
+            self.assertTrue(second["checks"]["watertight"])
+            self.assertEqual(len(second["renders"]), 4)
+            for path in second["renders"]:
+                with open(path, "rb") as handle:
+                    self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
+
+            with open(os.path.join(out_dir, "history.json"), encoding="utf-8") as handle:
+                history = json.load(handle)
+            self.assertTrue(history["passed"])
+            self.assertEqual(history["fixer"], "llm")
+            self.assertEqual(history["stop_reason"], "all checks passed")
+            self.assertEqual(len(history["rounds"]), 2)
+            r1, r2 = history["rounds"]
+            self.assertFalse(r1["passed"])
+            self.assertFalse(r1["checks"]["watertight"])
+            self.assertIn("LLM (fake-text) rewrote the script", r1["fix"])
+            self.assertTrue(r2["passed"])
+            with open(start_script, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), OPEN_BROKEN_SCRIPT)
+            with open(os.path.join(out_dir, "final.py"), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), FIXED_SCRIPT)
+
+            requests = self._text_requests()
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(self._vision_requests(), [])
+            request = requests[0]
+            self.assertTrue(request["path"].endswith("/chat/completions"))
+            self.assertEqual(request["headers"].get("Authorization"), "Bearer test-llm-key")
+            payload = request["body"]
+            json.dumps(payload, allow_nan=False)
+            self.assertEqual(payload["model"], "fake-text")
+            self.assertTrue(math.isfinite(payload["temperature"]))
+            self.assertIsInstance(payload["max_tokens"], int)
+            self.assertGreater(payload["max_tokens"], 0)
+            self.assertEqual([item["role"] for item in payload["messages"]], ["system", "user"])
+            prompt = payload["messages"][1]["content"]
+            self.assertIn("Current build script:", prompt)
+            self.assertIn("import bmesh", prompt)
+            self.assertIn("non-manifold", prompt)
 
 
 @unittest.skipUnless(BLENDER, "Blender binary not found")
