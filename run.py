@@ -122,7 +122,7 @@ def main():
     ]
     start = time.time()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=args.timeout)
         output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     except subprocess.TimeoutExpired as exc:
         output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""

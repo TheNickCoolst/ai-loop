@@ -186,7 +186,11 @@ def judge_renders(description, render_paths, url, model, key="", timeout=180, la
         {"type": "text", "text": "Description of the 3D model:\n" + description + "\n\nRenders in order: " + ", ".join(os.path.basename(p) for p in render_paths)},
     ]
     for path in render_paths:
-        content.append({"type": "image_url", "image_url": {"url": _data_url(path)}})
+        try:
+            image_url = _data_url(path)
+        except OSError as exc:
+            return {"error": f"could not read render: {exc}"}
+        content.append({"type": "image_url", "image_url": {"url": image_url}})
     payload = {
         "model": model,
         "messages": [

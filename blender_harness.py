@@ -124,6 +124,8 @@ def analyze_scene():
     warnings = []
     if not objs:
         warnings.append("build script created no mesh objects")
+    elif total_faces == 0:
+        warnings.append("mesh objects have no faces (empty mesh)")
     if non_manifold_edges > 0:
         warnings.append(f"{non_manifold_edges} non-manifold edges: mesh has holes or broken faces")
     if loose_verts > 0:
@@ -142,7 +144,7 @@ def analyze_scene():
 
     checks = {
         "has_mesh": bool(objs),
-        "watertight": bool(objs) and non_manifold_edges == 0,
+        "watertight": bool(objs) and total_faces > 0 and non_manifold_edges == 0,
         "no_loose_vertices": loose_verts == 0,
         "on_ground": bool(objs) and layout["on_ground"],
         "upright": bool(objs) and not layout["support"]["inverted_support"],

@@ -403,11 +403,15 @@ def layout_warnings(
             "The big flat part (tabletop, seat) must be at the top, the small legs/feet at the bottom"
         )
     for item in layout.get("floating_parts") or []:
+        if not isinstance(item, dict):
+            continue
         warnings.append(
             f"floating_part: {item.get('name')} touches neither the ground nor a grounded part "
             f"(gap {item.get('gap')} m to {item.get('toward')}): {item.get('move')}"
         )
     for item in layout.get("overlaps") or []:
+        if not isinstance(item, dict):
+            continue
         if (
             float(item.get("ratio", 0.0)) >= strong_overlap_ratio
             and float(item.get("size_ratio", 1.0)) <= max_size_ratio
