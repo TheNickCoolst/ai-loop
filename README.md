@@ -88,7 +88,7 @@ Fixers (`--fixer auto|rules|llm`):
 
   Key (optional): `BLENDER_AI_LLM_KEY`. Works with a local Ollama server or any hosted OpenAI-compatible API. Without URL and model, `auto` falls back to `rules`.
 
-Options: `--max-rounds 5`, `--target-size 1.0`, `--task "<text>"`, `--res 512`, `--samples 16`, `--timeout 300`, `--out <dir>`, `--fixer auto|rules|llm`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--diagnose-only`.
+Options: `--max-rounds 5`, `--target-size 1.0`, `--task "<text>"`, `--res 512`, `--samples 16`, `--timeout 300`, `--out <dir>`, `--fixer auto|rules|llm`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--diagnose-only`, `--json`.
 
 Stop conditions: all checks pass, `--max-rounds` is reached, a round gives the same result as the round before, or the fixer has no fix.
 
@@ -98,7 +98,9 @@ Output in `ai-loop/out/<script name>-loop/`:
 - `final.py` — the last script (the passing one if the loop succeeded).
 - `history.json` — what failed, what the fixer did, and why the loop stopped.
 
-Exit code 0: a round passed all checks. Exit code 1: stopped without success.
+Exit code 0: a round passed all checks and the artifacts were written. Exit code 1: stopped without success, or a report/history/final write failed.
+
+`loop.py` removes old `history.json` and `final.py` before a run, reads the start script strictly as UTF-8 and reports unreadable start scripts with a clear error, checks that the `report.json` from `run.py` is a JSON object, and reports write errors for `current.py`, round `build.py`, `judge.json`, `final.py` and `history.json` cleanly. `rules_fixer.read_rule_state` sanitizes corrupt or mistyped `# auto-fix-state` JSON (bad booleans, target size, moves); `merge_floating_moves` and `floating_obj_moves` ignore malformed entries and non-finite vectors. `--json` prints one clean JSON summary on stdout (`stage: loop`, `ok`, `passed`, `fixer`, `judge_model`, `stop_reason`, `rounds`, `failed`, `checks`, `warnings`, `final_script`, `history`, `error`, `message`); round output and progress lines go to stderr, and config/input/output errors stay valid JSON with exit 1.
 
 The original script is never changed.
 
@@ -140,6 +142,8 @@ Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw
 `tests/test_consistency.py` checks that every long flag in this README exists in a script help output and that every help flag is documented here (external tool flags such as `llama-server --host` and `gh pr merge --squash` are excluded). It also checks that all `example_*.py` files compile, carry a docstring and `import bpy`, avoid TODO/FIXME markers and bare `except:`, and are listed in this README.
 
 `tests/test_run.py` covers `run.py` itself: `find_blender` lookup order, `parse_report`, `print_summary`, `--diagnose-only`, timeout and error handling, and exit codes. Its real Blender test runs `loop.py --fixer rules` on an open, floating plane script and checks that round 2 passes and `final.py` also passes `run.py`; it is skipped when no Blender binary is found.
+
+`tests/test_loop.py` covers the loop, rule fixer edge cases, `--json` summaries (success, failed checks, build error, config/input/output errors, clean stdout/stderr split), corrupt existing `history.json`/stale artifacts, directory/write errors for `history.json`/`final.py`/`current.py`, unreadable start scripts, malformed rule state and malformed floating moves, and `print_round` stream/malformed fields.
 
 `tests/test_from_text.py` covers `from_text.py` offline: `slugify`, `generate_script` retries on HTTP/runtime errors and replies without code (including a custom log callback), the error exit when the model gives no script, `write_text_file` errors, the `request.txt` and `start.py` output files, the default `out/text-<slug>` folder, the judge key/URL fallback (`--judge-key`, `BLENDER_AI_VISION_KEY`, then the text LLM key), and `--json` summaries for success, loop/generation/config/output/loop-start failures with clean stdout JSON and progress on stderr.
 
