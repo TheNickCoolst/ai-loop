@@ -135,13 +135,13 @@ CLI limits are validated in a shared `cli_util.py` (`require_positive`, `require
 
 In `blender_harness.py`, world/engine/sample setup catches specific Blender exceptions and records a warning in the report instead of hiding it; a failure in build, analyze, render or save records a structured `error_stage` and `error_type` next to the traceback. `tests/test_harness_units.py` covers these paths offline with fake bpy modules, and the real Blender tests check the error stages.
 
-Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw JSON with trailing commas, normalizes `matches` strings and clamps scores to 0..10 (invalid scores become 0); `judge_renders` returns an `error` field for unreadable render paths, timeouts, HTTP errors and broken reply bodies (`tests/test_judge.py`). `llm_client.chat_completion` checks that config has a URL and model and retries timeouts and `http.client` protocol errors (`tests/test_modules.py`). `from_text.py` exits with a clear message when the output folder cannot be created. `geometry_diag.py` skips malformed shells and sanitizes non-finite or inverted bounding boxes so the layout report stays valid JSON (`tests/test_edges.py`).
+Edge cases in the judge and helpers: `judge.parse_verdict` accepts fenced or raw JSON with trailing commas, normalizes `matches` strings and clamps scores to 0..10 (invalid scores become 0); `judge_renders` returns an `error` field for unreadable render paths, timeouts, HTTP errors and broken reply bodies (`tests/test_judge.py`). `llm_client.chat_completion` checks that config has a URL and model and retries timeouts and `http.client` protocol errors (`tests/test_modules.py`). `from_text.py` exits with a clear message when the output folder cannot be created and reports write failures cleanly. `geometry_diag.py` skips malformed shells and sanitizes non-finite or inverted bounding boxes so the layout report stays valid JSON (`tests/test_edges.py`); its long helpers are split into small functions (`_normalize_bounds`, `_overlap_entry`, `_support_band_metrics`, `_connected_groups`, `_component_bounds`, `_closest_grounded`, `_floating_part`, `_safe_bbox`, `_listed_shells`, `_ground_warning`, `_support_warning`, `_floating_warnings`, `_overlap_warnings`, `_preflight_checks`, `_preflight_layout_facts`). `tests/test_geometry_properties.py` adds deterministic property tests: random overlap volumes match the analytic value and are symmetric, disjoint/touching boxes do not overlap, `find_overlaps` is order-independent, sorted and respects `limit`, floating boxes get sorted move hints, translation and mirroring preserve overlap/floating results, connectivity is monotone in tolerance, and random scenes always stay strict JSON with consistent summary fields.
 
 `tests/test_consistency.py` checks that every long flag in this README exists in a script help output and that every help flag is documented here (external tool flags such as `llama-server --host` and `gh pr merge --squash` are excluded). It also checks that all `example_*.py` files compile, carry a docstring and `import bpy`, avoid TODO/FIXME markers and bare `except:`, and are listed in this README.
 
 `tests/test_run.py` covers `run.py` itself: `find_blender` lookup order, `parse_report`, `print_summary`, `--diagnose-only`, timeout and error handling, and exit codes. Its real Blender test runs `loop.py --fixer rules` on an open, floating plane script and checks that round 2 passes and `final.py` also passes `run.py`; it is skipped when no Blender binary is found.
 
-`tests/test_from_text.py` covers `from_text.py` offline: `slugify`, `generate_script` retries on HTTP/runtime errors and replies without code, the error exit when the model gives no script, the `request.txt` and `start.py` output files, the default `out/text-<slug>` folder, and the judge key/URL fallback (`--judge-key`, `BLENDER_AI_VISION_KEY`, then the text LLM key).
+`tests/test_from_text.py` covers `from_text.py` offline: `slugify`, `generate_script` retries on HTTP/runtime errors and replies without code (including a custom log callback), the error exit when the model gives no script, `write_text_file` errors, the `request.txt` and `start.py` output files, the default `out/text-<slug>` folder, the judge key/URL fallback (`--judge-key`, `BLENDER_AI_VISION_KEY`, then the text LLM key), and `--json` summaries for success, loop/generation/config/output/loop-start failures with clean stdout JSON and progress on stderr.
 
 `tests/test_edges.py` covers geometry edge cases: flat models (zero height) and line models (zero footprint), zero-volume shells, shells without names, diagonal floating moves with one step per axis, multiple floating parts sorted by gap, malformed layout fields, and `preflight_report` with `None` / whitespace errors / non-dict entries.
 
@@ -164,6 +164,7 @@ The vision judge (`judge.py`, used by `loop.py --judge-model` and `from_text.py`
 BLENDER_AI_LLM_URL=http://localhost:11434/v1 BLENDER_AI_LLM_MODEL=qwen2.5-coder \
     python3 ai-loop/from_text.py "a red mug with a handle"
 python3 ai-loop/from_text.py "a simple wooden chair" --out ai-loop/out/chair
+python3 ai-loop/from_text.py "a simple wooden chair" --out ai-loop/out/chair --json
 ```
 
 Steps:
@@ -171,7 +172,9 @@ Steps:
 1. The model gets the description and the mesh rules, and writes a build script (`start.py`). A reply without Python code is retried (3 tries).
 2. `loop.py` runs the script, checks the mesh, renders 4 views and repairs the script with the LLM until all checks pass or the loop stops. Every repair prompt contains the description, so fixes keep the goal.
 
-Options: `--out`, `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--timeout 300`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`.
+Options: `--out`, `--max-rounds 5`, `--target-size 1.0`, `--res 512`, `--samples 16`, `--timeout 300`, `--llm-url`, `--llm-model`, `--llm-key`, `--judge-url`, `--judge-model`, `--judge-key`, `--min-score 7`, `--json`.
+
+`--json` prints one clean JSON summary on stdout (`stage: from_text`, `ok`, `failed`, `error`, `message`, `description`, `out_dir`, `model`, `judge_model`, `start_script`, `loop_returncode`); progress lines and the `loop.py` output go to stderr. Missing model config, output-folder or write errors, generation failures, failed loop starts and non-zero loop exits become clean JSON errors with exit 1 in `--json` mode; without `--json`, write and start failures print `FAIL: ...` and config/folder errors still exit with the clear message.
 
 Output: `start.py`, `request.txt`, `round_N/`, `final.py`, `history.json`.
 

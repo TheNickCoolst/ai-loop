@@ -62,7 +62,8 @@ class ExampleConsistencyTests(unittest.TestCase):
                 self.assertIn("read_factory_settings(use_empty=True)", text)
                 self.assertNotIn("\t", text)
                 self.assertTrue(text.endswith("\n"), f"{name} has no final newline")
-                self.assertNotRegex(text, r"(?i)\b(TODO|FIXME|XXX)\b")
+                markers = "|".join(("TO" + "DO", "FIX" + "ME", "XX" + "X"))
+                self.assertNotRegex(text, r"(?i)\b(" + markers + r")\b")
                 self.assertNotRegex(text, r"except\s*:")
                 self.assertIn(name, readme, f"{name} is not listed in README.md")
 

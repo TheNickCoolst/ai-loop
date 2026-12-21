@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
@@ -116,6 +117,38 @@ class GenerateScriptTests(unittest.TestCase):
         self.assertIsNone(code)
         self.assertEqual(reason, "the reply had no Python code")
         self.assertEqual(len(calls), 2)
+
+    def test_log_callback_receives_attempt_errors(self):
+        lines = []
+        replies = [RuntimeError("connection refused"), GOOD_REPLY]
+
+        def fake_chat(cfg, system, prompt):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with mock.patch.object(from_text.loop, "chat_completion", side_effect=fake_chat), \
+                redirect_stdout(io.StringIO()) as out:
+            code, reason = from_text.generate_script("a mug", CFG, 1.0, log=lines.append)
+        self.assertEqual(code, GOOD_CODE)
+        self.assertIsNone(reason)
+        self.assertEqual(lines, ["  attempt 1: connection refused"])
+        self.assertEqual(out.getvalue(), "")
+
+
+class WriteTextFileTests(unittest.TestCase):
+    def test_writes_and_reports_open_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "note.txt")
+            self.assertIsNone(from_text.write_text_file(path, "hello\n"))
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "hello\n")
+            folder = os.path.join(tmp, "as_dir")
+            os.makedirs(folder)
+            error = from_text.write_text_file(folder, "x")
+        self.assertIn("could not write", error)
+        self.assertIn("as_dir", error)
 
 
 class MainTests(unittest.TestCase):
@@ -275,6 +308,142 @@ class MainTests(unittest.TestCase):
         cmd = calls["cmd"]
         self.assertEqual(cmd[cmd.index("--judge-url") + 1], "http://flag/v1")
         self.assertEqual(cmd[cmd.index("--judge-key") + 1], "flag-key")
+
+    def _run_json(self, argv, code=GOOD_CODE, reason=None, run_rc=0, run_stdout="",
+                  run_stderr="", side_effect=None):
+        calls = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            calls["cmd"] = cmd
+            calls["kwargs"] = kwargs
+            if side_effect is not None:
+                raise side_effect
+            return mock.Mock(returncode=run_rc, stdout=run_stdout, stderr=run_stderr)
+
+        with mock.patch.object(from_text.sys, "argv", argv), \
+                mock.patch.object(from_text, "generate_script", return_value=(code, reason)), \
+                mock.patch.object(from_text.subprocess, "run", side_effect=fake_run), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            try:
+                rc = from_text.main()
+            except SystemExit as exc:
+                rc = exc
+        return rc, out.getvalue(), err.getvalue(), calls
+
+    def _json_argv(self, *extra):
+        return self._argv("a red mug", "--out", self.out, "--llm-url", CFG["url"],
+                          "--llm-model", CFG["model"], "--json", *extra)
+
+    def test_json_success_prints_only_clean_json(self):
+        rc, out, err, calls = self._run_json(
+            self._json_argv(), run_stdout="loop log line\n", run_stderr="loop err line\n",
+        )
+        self.assertEqual(rc, 0)
+        summary = json.loads(out)
+        self.assertEqual(summary["stage"], "from_text")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertIsNone(summary["error"])
+        self.assertEqual(summary["message"], "completed")
+        self.assertEqual(summary["description"], "a red mug")
+        self.assertEqual(summary["out_dir"], self.out)
+        self.assertEqual(summary["model"], CFG["model"])
+        self.assertIsNone(summary["judge_model"])
+        self.assertEqual(summary["loop_returncode"], 0)
+        self.assertEqual(summary["start_script"], os.path.join(self.out, "start.py"))
+        self.assertNotIn("Description:", out)
+        self.assertNotIn("First script:", out)
+        self.assertIn("Description: a red mug", err)
+        self.assertIn("First script:", err)
+        self.assertIn("loop log line", err)
+        self.assertIn("loop err line", err)
+        self.assertTrue(calls["kwargs"].get("capture_output"))
+        self.assertTrue(calls["kwargs"].get("text"))
+
+    def test_json_loop_failure_is_clean_json(self):
+        rc, out, err, _ = self._run_json(self._json_argv(), run_rc=1)
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["loop"])
+        self.assertEqual(summary["loop_returncode"], 1)
+        self.assertEqual(summary["error"], "loop.py exited with code 1")
+        self.assertNotIn("FAIL:", out)
+        self.assertIn("Running check and repair loop...", err)
+
+    def test_json_generation_failure_is_clean_json(self):
+        rc, out, err, calls = self._run_json(
+            self._json_argv(), code=None, reason="the reply had no Python code",
+        )
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["generate"])
+        self.assertIn("the reply had no Python code", summary["error"])
+        self.assertIsNone(summary["start_script"])
+        self.assertIsNone(summary["loop_returncode"])
+        self.assertNotIn("cmd", calls)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "start.py")))
+        with open(os.path.join(self.out, "request.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "a red mug\n")
+
+    def test_json_missing_config_returns_json_error(self):
+        rc, out, err, calls = self._run_json(self._argv("a mug", "--out", self.out, "--json"))
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["stage"], "from_text")
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["config"])
+        self.assertIn("BLENDER_AI_LLM_URL", summary["error"])
+        self.assertNotIn("cmd", calls)
+        self.assertNotIn("FAIL:", out)
+
+    def test_json_out_folder_error_is_clean_json(self):
+        out_file = os.path.join(self.tmp.name, "not-a-folder")
+        with open(out_file, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        rc, out, _, calls = self._run_json(
+            self._argv("a mug", "--out", out_file, "--llm-url", CFG["url"],
+                       "--llm-model", CFG["model"], "--json"),
+        )
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("cannot create output folder", summary["error"])
+        self.assertNotIn("cmd", calls)
+
+    def test_json_request_write_error_is_clean_json(self):
+        os.makedirs(os.path.join(self.out, "request.txt"))
+        rc, out, _, calls = self._run_json(self._json_argv())
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("could not write", summary["error"])
+        self.assertIn("request.txt", summary["error"])
+        self.assertNotIn("cmd", calls)
+
+    def test_json_start_script_write_error_is_clean_json(self):
+        os.makedirs(self.out)
+        os.makedirs(os.path.join(self.out, "start.py"))
+        rc, out, _, calls = self._run_json(self._json_argv())
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["failed"], ["output"])
+        self.assertIn("could not write", summary["error"])
+        self.assertIn("start.py", summary["error"])
+        self.assertNotIn("cmd", calls)
+
+    def test_json_loop_start_error_is_clean_json(self):
+        rc, out, _, _ = self._run_json(
+            self._json_argv(), side_effect=OSError("missing loop"),
+        )
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["loop"])
+        self.assertIn("could not start loop.py: missing loop", summary["error"])
+        self.assertEqual(summary["start_script"], os.path.join(self.out, "start.py"))
+        self.assertIsNone(summary["loop_returncode"])
 
     def test_no_key_flags_when_no_key_anywhere(self):
         with mock.patch.object(from_text.loop, "chat_completion", return_value=GOOD_REPLY), \
