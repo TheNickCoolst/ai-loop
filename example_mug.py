@@ -33,13 +33,15 @@ bm.free()
 cup = bpy.data.objects.new("MugBody", mesh)
 bpy.context.collection.objects.link(cup)
 
-# --- Handle: torus standing in the XZ plane, pushed into the wall -----
+# --- Handle: torus standing in the XZ plane, touching the outer wall ---
+# The cup wall ends at x = 0.45. The torus reaches x = location_x - (major + minor),
+# so it touches the wall at x = 0.45 and does not overlap the cup.
 bpy.ops.mesh.primitive_torus_add(
     major_radius=0.26,
     minor_radius=0.055,
     major_segments=40,
     minor_segments=12,
-    location=(0.60, 0.0, 0.52),
+    location=(0.765, 0.0, 0.52),
     rotation=(math.radians(90.0), 0.0, 0.0),
 )
 handle = bpy.context.active_object
