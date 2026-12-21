@@ -145,6 +145,7 @@ def analyze_scene():
         "watertight": bool(objs) and non_manifold_edges == 0,
         "no_loose_vertices": loose_verts == 0,
         "on_ground": bool(objs) and layout["on_ground"],
+        "upright": bool(objs) and not layout["support"]["inverted_support"],
     }
     return {
         "objects": names,

@@ -34,6 +34,7 @@ Exit code 0 means: the build script ran and all checks passed. Exit code 1 means
 - `checks.no_loose_vertices` — no vertices without edges.
 - `checks.has_mesh` — at least one mesh object exists.
 - `checks.on_ground` — the lowest point of the model touches the ground plane Z = 0 (tolerance: the larger of 1 cm and 2% of the model height). The model may not stand below the ground and may not float.
+- `checks.upright` — the model does not stand upside down (support-base heuristic, see `layout.support`). True for models with fewer than 3 parts (a mug with a handle is not judged).
 - `loose_parts` — number of separate closed shells. A mug with a separate handle has 2. This is a warning, not a failure.
 - `dimensions` — bounding box size in meters.
 - `layout` — world-space numbers measured after the run (see below).
@@ -45,10 +46,11 @@ The harness measures the world-space bounding box of the whole model and of each
 
 - `z_min`, `z_max`, `height` — lowest point, highest point and height in meters (Z is up, ground is Z = 0).
 - `on_ground`, `below_ground`, `floating`, `ground_gap`, `ground_tolerance` — ground contact.
-- `overlaps` — pairs of parts whose bounding boxes intersect: names, overlap volume in m³ and the share of the smaller part. Parts that only touch do not count. Strong overlaps (40% or more) also add a warning.
+- `overlaps` — pairs of parts whose bounding boxes intersect: names, overlap volume in m³, the share of the smaller part (`ratio`) and its size relative to the larger part (`size_ratio`). Parts that only touch do not count. A warning is added only for a part that is mostly buried: `ratio` ≥ 60% and `size_ratio` ≤ 0.5, so a handle pushed into a mug wall (about 26% in the example mug) gives no alarm. Overlaps are always listed in `layout.overlaps` for the AI.
+- `support` — support-base heuristic for models with 3 or more parts (table, chair, shelf): compares the summed footprint area of parts in the lowest 15% of the height (`bottom_area`, `bottom_parts`) with the highest 15% (`top_area`, `top_parts`). `inverted_support` is true when the bottom band is a big slab covering at least half the footprint and has at least 4x the area of the top band. A table has small legs at the bottom and a big top at the top; if the top slab is at the bottom and the legs point up, the model stands upside down and gets the warning `inverted_support`.
 - `shells` — the bounding box (min / max) of up to 16 parts.
 
-`loop.py` gives these numbers to the LLM fixer in the repair prompt (as text and inside the report JSON), so the model moves parts with real coordinates instead of guessing. The `rules` fixer moves the model so its lowest point is at Z = 0 when `on_ground` fails.
+`loop.py` gives these numbers to the LLM fixer in the repair prompt (as text and inside the report JSON), so the model moves parts with real coordinates instead of guessing. When `inverted_support` is set, the prompt says `BAD (inverted_support): the model stands UPSIDE DOWN` and tells the model to turn it the right way up. The `rules` fixer moves the model so its lowest point is at Z = 0 when `on_ground` fails; it cannot turn a model over, so `upright` stays open for the LLM fixer.
 
 ## Automatic repair loop
 

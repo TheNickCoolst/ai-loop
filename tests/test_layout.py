@@ -265,6 +265,212 @@ class RepairPromptTests(unittest.TestCase):
         self.assertIn('"on_ground": true', prompt)
 
 
+def upright_table_shells():
+    """Normal table: thin top at the top (z 0.72..0.78), four thin legs from z = 0."""
+    return table_shells()
+
+
+def upside_down_table_shells():
+    """Flipped table: top slab at the bottom (z -0.5..-0.44), four legs pointing up."""
+    shells = [shell("Top", (-0.5, -0.5, -0.5), (0.5, 0.5, -0.44))]
+    for i, (x, y) in enumerate(((0.42, 0.42), (0.42, -0.42), (-0.42, 0.42), (-0.42, -0.42))):
+        shells.append(shell(f"Leg{i}", (x - 0.04, y - 0.04, -0.44), (x + 0.04, y + 0.04, 0.28)))
+    return shells
+
+
+def chair_shells():
+    """Chair: four legs at the bottom, seat and backrest at the top."""
+    shells = [shell("Seat", (-0.25, -0.25, 0.44), (0.25, 0.25, 0.50))]
+    for i, (x, y) in enumerate(((0.21, 0.21), (0.21, -0.21), (-0.21, 0.21), (-0.21, -0.21))):
+        shells.append(shell(f"Leg{i}", (x - 0.025, y - 0.025, 0.0), (x + 0.025, y + 0.025, 0.44)))
+    shells.append(shell("Back", (-0.25, 0.22, 0.50), (0.25, 0.26, 1.0)))
+    return shells
+
+
+def mug_like_shells(push=0.0):
+    """Mug body (cylinder box) and a handle ring box pushed into the wall by `push` meters."""
+    body = shell("MugBody.0", (-0.45, -0.45, 0.0), (0.45, 0.45, 1.0))
+    x_center = 0.60 - push
+    handle = shell(
+        "MugBody.1",
+        (x_center - 0.315, -0.055, 0.205),
+        (x_center + 0.315, 0.055, 0.835),
+    )
+    return [body, handle]
+
+
+class SupportHeuristicTests(unittest.TestCase):
+    def test_upright_table_is_not_inverted(self):
+        shells = upright_table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        support = layout["support"]
+        self.assertTrue(support["evaluated"])
+        self.assertFalse(support["inverted_support"])
+        self.assertGreater(support["top_area"], support["bottom_area"])
+        self.assertAlmostEqual(support["bottom_area"], 4 * 0.08 * 0.08, places=4)
+        self.assertAlmostEqual(support["top_area"], 1.0, places=4)
+        self.assertEqual(support["bottom_parts"], 4)
+        self.assertGreaterEqual(support["top_parts"], 1)
+        self.assertFalse(any("inverted_support" in w for w in geometry_diag.layout_warnings(layout)))
+
+    def test_upside_down_table_is_flagged(self):
+        shells = upside_down_table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        support = layout["support"]
+        self.assertTrue(support["evaluated"])
+        self.assertTrue(support["inverted_support"])
+        self.assertAlmostEqual(support["bottom_area"], 1.0, places=4)
+        self.assertAlmostEqual(support["top_area"], 4 * 0.08 * 0.08, places=4)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertTrue(any(w.startswith("inverted_support:") for w in warnings))
+
+    def test_upside_down_table_that_is_grounded_is_still_flagged(self):
+        # shifted so z_min = 0: on_ground is true, only the support test sees the flip
+        shells = upside_down_table_shells()
+        shells = [
+            shell(s["name"], (s["bbox_min"][0], s["bbox_min"][1], s["bbox_min"][2] + 0.5),
+                  (s["bbox_max"][0], s["bbox_max"][1], s["bbox_max"][2] + 0.5))
+            for s in shells
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["on_ground"])
+        self.assertTrue(layout["support"]["inverted_support"])
+
+    def test_upright_chair_is_not_inverted(self):
+        shells = chair_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["support"]["evaluated"])
+        self.assertFalse(layout["support"]["inverted_support"])
+
+    def test_two_part_mug_is_not_judged(self):
+        shells = mug_like_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        support = layout["support"]
+        self.assertFalse(support["evaluated"])
+        self.assertFalse(support["inverted_support"])
+        self.assertEqual(support["parts"], 2)
+
+    def test_tall_top_does_not_false_alarm_on_narrow_base(self):
+        # a pedestal: small foot at the bottom, wide top -> upright, no alarm
+        shells = [
+            shell("Foot", (-0.1, -0.1, 0.0), (0.1, 0.1, 0.03)),
+            shell("Stem", (-0.03, -0.03, 0.03), (0.03, 0.03, 0.7)),
+            shell("Top", (-0.5, -0.5, 0.7), (0.5, 0.5, 0.74)),
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["support"]["evaluated"])
+        self.assertFalse(layout["support"]["inverted_support"])
+
+
+class HandleOverlapThresholdTests(unittest.TestCase):
+    def _mug_layout(self, push):
+        shells = mug_like_shells(push)
+        lo, hi = bbox_of(shells)
+        return geometry_diag.diagnose(lo, hi, shells)
+
+    def test_example_mug_handle_does_not_trigger_deep_overlap_warning(self):
+        # real numbers from the example mug: overlap 0.0114 m^3, 26% of the handle box
+        layout = self._mug_layout(0.0)
+        overlaps = layout["overlaps"]
+        self.assertEqual(len(overlaps), 1)
+        item = overlaps[0]
+        self.assertAlmostEqual(item["volume"], 0.0114, places=3)
+        self.assertAlmostEqual(item["ratio"], 0.26, places=2)
+        self.assertLess(item["size_ratio"], 0.5)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertFalse(any("overlap deeply" in w for w in warnings))
+        self.assertFalse(any("MugBody" in w for w in warnings))
+
+    def test_deeper_pushed_handle_still_has_no_false_alarm(self):
+        # handle pushed 0.2 m into the body: box overlap ratio ~0.58, still under threshold
+        layout = self._mug_layout(0.2)
+        item = layout["overlaps"][0]
+        self.assertGreater(item["ratio"], 0.4)
+        self.assertLess(item["ratio"], geometry_diag.DEFAULT_STRONG_OVERLAP_RATIO)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertFalse(any("overlap deeply" in w for w in warnings))
+
+    def test_handle_pushed_far_into_body_does_warn(self):
+        # handle mostly buried: box overlap ratio above 0.6 -> real problem
+        layout = self._mug_layout(0.5)
+        item = layout["overlaps"][0]
+        self.assertGreaterEqual(item["ratio"], geometry_diag.DEFAULT_STRONG_OVERLAP_RATIO)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertTrue(any("overlap deeply" in w for w in warnings))
+
+    def test_two_similar_sized_parts_do_not_warn_even_with_high_overlap(self):
+        shells = [
+            shell("A", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
+            shell("B", (0.35, 0.0, 0.0), (1.35, 1.0, 1.0)),
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        item = layout["overlaps"][0]
+        self.assertAlmostEqual(item["ratio"], 0.65, places=2)
+        self.assertAlmostEqual(item["size_ratio"], 1.0, places=2)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertFalse(any("overlap deeply" in w for w in warnings))
+
+
+class InvertedPromptTests(RepairPromptTests):
+    """Reuse the fake LLM server from RepairPromptTests."""
+
+    def _inverted_report(self):
+        shells = upside_down_table_shells()
+        # shift up so it stands on the ground: only the support check fails
+        shells = [
+            shell(s["name"], (s["bbox_min"][0], s["bbox_min"][1], s["bbox_min"][2] + 0.5),
+                  (s["bbox_max"][0], s["bbox_max"][1], s["bbox_max"][2] + 0.5))
+            for s in shells
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        return _report(layout=layout, checks={
+            "has_mesh": True, "watertight": True, "no_loose_vertices": True,
+            "on_ground": True, "upright": False,
+        })
+
+    def test_inverted_report_puts_inverted_support_into_prompt(self):
+        prompt = self._prompt(self._inverted_report())
+        self.assertIn("inverted_support", prompt)
+        self.assertIn("the model stands UPSIDE DOWN", prompt)
+        self.assertIn("Turn the model the right way up", prompt)
+        self.assertIn("tabletop is the highest part", prompt)
+
+    def test_upright_table_prompt_reports_orientation_ok(self):
+        prompt = self._prompt(_report())
+        self.assertIn("Orientation OK", prompt)
+        self.assertNotIn("BAD (inverted_support)", prompt)
+
+
+class InvertedLoopTests(unittest.TestCase):
+    def test_rules_fixer_stops_on_upside_down_table(self):
+        shells = upside_down_table_shells()
+        shells = [
+            shell(s["name"], (s["bbox_min"][0], s["bbox_min"][1], s["bbox_min"][2] + 0.5),
+                  (s["bbox_max"][0], s["bbox_max"][1], s["bbox_max"][2] + 0.5))
+            for s in shells
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        report = _report(layout=layout, checks={
+            "has_mesh": True, "watertight": True, "no_loose_vertices": True,
+            "on_ground": True, "upright": False,
+        })
+        new_text, reason = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIsNone(new_text)
+        self.assertIn("no rule matches", reason)
+        floating = loop.signature(report)
+        upright = loop.signature(_report())
+        self.assertNotEqual(floating, upright)
+
+
 class GroundRuleFixTests(unittest.TestCase):
     def test_floating_report_gets_ground_shift_block(self):
         report = _misplaced_report(0.3)
