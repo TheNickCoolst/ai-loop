@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -198,6 +199,27 @@ class FakeOpenAITests(unittest.TestCase):
              mock.patch.object(loop.sys, "argv", argv):
             code = loop.main()
         return code, calls["n"]
+
+    def test_chat_completion_retries_timeout_against_mock_server(self):
+        self.server.text_replies = ["recovered"]
+        real_urlopen = urllib.request.urlopen
+        calls = {"n": 0}
+
+        def flaky(request, timeout=0):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise TimeoutError("timed out")
+            return real_urlopen(request, timeout=timeout)
+
+        cfg = {"url": self.llm_url, "model": "fake-text", "key": ""}
+        with mock.patch("urllib.request.urlopen", side_effect=flaky), \
+                mock.patch("time.sleep"):
+            content = loop.chat_completion(cfg, "sys", "user")
+        self.assertEqual(content, "recovered")
+        self.assertEqual(calls["n"], 3)
+        requests = self._text_requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["body"]["model"], "fake-text")
 
     def test_full_text_to_3d_cycle_repairs_layout_then_judge_passes(self):
         broken = make_report(broken_table_shells(), ["Top", "Leg0", "Leg1", "Leg2", "Leg3"])

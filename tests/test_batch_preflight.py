@@ -350,6 +350,39 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn("error", failed["fail.py"])
         json.dumps(summary)
 
+    def test_parallel_batch_serializes_scripts_with_same_basename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            one = os.path.join(tmp, "one", "model.py")
+            two = os.path.join(tmp, "two", "model.py")
+            scripts = [one, two, os.path.join(tmp, "other.py")]
+            for script in scripts:
+                os.makedirs(os.path.dirname(script), exist_ok=True)
+                with open(script, "w", encoding="utf-8") as handle:
+                    handle.write(SCRIPT)
+            active = {}
+            overlap = []
+            lock = threading.Lock()
+            barrier = threading.Barrier(2, timeout=5)
+
+            def fake_run(cmd, **kwargs):
+                out_dir = cmd[cmd.index("--out") + 1]
+                with lock:
+                    if active.get(out_dir):
+                        overlap.append(out_dir)
+                    active[out_dir] = active.get(out_dir, 0) + 1
+                if cmd[2] in (one, scripts[2]):
+                    barrier.wait()
+                time.sleep(0.05)
+                with lock:
+                    active[out_dir] -= 1
+                return mock.Mock(stdout=_summary(True), stderr="", returncode=0)
+
+            with mock.patch.object(batch.subprocess, "run", side_effect=fake_run):
+                summary = batch.batch(scripts, os.path.join(tmp, "out"), jobs=3)
+        self.assertTrue(summary["ok"])
+        self.assertEqual([item["script"] for item in summary["scripts"]], scripts)
+        self.assertEqual(overlap, [])
+
     def test_jobs_larger_than_script_count_still_works(self):
         with tempfile.TemporaryDirectory() as tmp:
             scripts = [os.path.join(tmp, "a.py"), os.path.join(tmp, "b.py")]
