@@ -165,6 +165,16 @@ class ParseReportTests(unittest.TestCase):
         raw = run.MARK_BEGIN + "\n" + json.dumps(report, ensure_ascii=False) + "\n" + run.MARK_END
         self.assertEqual(run.parse_report(raw), report)
 
+    def test_non_object_json_is_rejected(self):
+        for raw in ("[]", '"text"', "42", "null", "true"):
+            with self.subTest(raw=raw):
+                text = run.MARK_BEGIN + "\n" + raw + "\n" + run.MARK_END
+                self.assertIsNone(run.parse_report(text))
+
+    def test_empty_or_none_output_is_rejected(self):
+        self.assertIsNone(run.parse_report(""))
+        self.assertIsNone(run.parse_report(None))
+
 
 class PrintSummaryTests(unittest.TestCase):
     def _summary(self, report):
@@ -222,6 +232,30 @@ class PrintSummaryTests(unittest.TestCase):
         self.assertIn("  FAIL", text)
         self.assertNotIn("objects:", text)
 
+    def test_nonzero_blender_exit_is_printed_as_failure(self):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            run.print_summary(_harness_report(), "/tmp/out", "/tmp/model.py", blender_returncode=2)
+        text = out.getvalue()
+        self.assertIn("blender:    exit code 2", text)
+        self.assertIn("  FAIL", text)
+        self.assertNotIn("  OK", text)
+
+    def test_malformed_report_fields_do_not_crash(self):
+        text = self._summary({
+            "ok": True,
+            "objects": [1, None],
+            "dimensions": ["x", None],
+            "checks": None,
+            "layout": {"z_min": "abc", "overlaps": "no", "floating_parts": None, "support": []},
+            "warnings": "not a list",
+            "renders": None,
+            "seconds": "soon",
+        })
+        self.assertIn("Build: /tmp/model.py", text)
+        self.assertIn("objects:    2 (1, None)", text)
+        self.assertIn("dimensions: 0.000 x 0.000 x 0.000 m", text)
+        self.assertIn("  OK", text)
+
 
 class MainTests(unittest.TestCase):
     def setUp(self):
@@ -267,6 +301,7 @@ class MainTests(unittest.TestCase):
         separator = cmd.index("--")
         self.assertEqual(cmd[separator + 1:], [self.script, self.out, "64", "2"])
         self.assertEqual(kwargs["timeout"], 90)
+        self.assertEqual(cmd[cmd.index("--python-exit-code") + 1], "1")
 
     def test_failed_check_returns_one_and_keeps_report(self):
         report = _harness_report(
@@ -369,6 +404,156 @@ class MainTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 run.main()
 
+    def test_report_with_non_object_json_returns_one_and_writes_nothing(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out],
+            stdout=run.MARK_BEGIN + "\n[]\n" + run.MARK_END,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: no report from Blender", out)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "report.json")))
+
+    def test_stale_report_is_removed_when_no_new_report_arrives(self):
+        os.makedirs(self.out)
+        stale = os.path.join(self.out, "report.json")
+        with open(stale, "w", encoding="utf-8") as handle:
+            handle.write('{"ok": true}')
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out],
+            stdout="Blender crashed", returncode=1,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: no report from Blender", out)
+        self.assertFalse(os.path.exists(stale))
+
+    def test_nonzero_blender_exit_fails_even_with_ok_report(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out],
+            report=_harness_report(), returncode=2,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("exit code 2", out)
+        self.assertIn("  FAIL", out)
+        self.assertNotIn("  OK", out)
+        self.assertTrue(os.path.exists(os.path.join(self.out, "report.json")))
+
+    def test_subprocess_oserror_returns_one_with_clear_message(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out],
+            side_effect=PermissionError("not executable"),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("no report from Blender", out)
+        self.assertIn("could not start Blender", out)
+        self.assertIn("not executable", out)
+
+    def test_report_write_error_returns_one(self):
+        with mock.patch.object(run, "write_report", return_value="could not write report.json: disk full"):
+            code, out, _, _ = self._run([self.script, "--out", self.out], report=_harness_report())
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL: could not write report.json: disk full", out)
+
+    def test_out_folder_is_a_file_raises_system_exit(self):
+        with open(self.out, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        code, _, _, fake_run = self._run([self.script, "--out", self.out])
+        self.assertIsInstance(code, SystemExit)
+        self.assertIn("cannot create output folder", str(code))
+        fake_run.assert_not_called()
+
+    def test_json_mode_prints_only_clean_json_on_success(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out, "--json"], report=_harness_report(),
+        )
+        self.assertEqual(code, 0)
+        summary = json.loads(out)
+        self.assertEqual(summary["stage"], "run")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertEqual(summary["script"], self.script)
+        self.assertEqual(summary["out_dir"], self.out)
+        self.assertEqual(summary["blender_returncode"], 0)
+        self.assertNotIn("Build:", out)
+        self.assertNotIn("  OK", out)
+        self.assertTrue(os.path.exists(os.path.join(self.out, "report.json")))
+
+    def test_json_mode_failed_check_stays_clean_json(self):
+        report = _harness_report(
+            checks={"has_mesh": True, "watertight": False, "no_loose_vertices": True,
+                    "on_ground": True, "upright": True, "connected": True},
+        )
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out, "--json"], report=report,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["watertight"])
+        self.assertIsNone(summary["error"])
+        self.assertNotIn("FAIL:", out)
+
+    def test_json_mode_nonzero_exit_is_clean_json_failure(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out, "--json"],
+            report=_harness_report(), returncode=2,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["blender_returncode"], 2)
+
+    def test_json_mode_no_report_is_clean_json_failure(self):
+        code, out, err, _ = self._run(
+            [self.script, "--out", self.out, "--json"],
+            stdout="Blender crashed hard", stderr="Segmentation fault", returncode=139,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["build"])
+        self.assertIn("no report from Blender", summary["error"])
+        self.assertIn("Blender exit code 139", summary["error"])
+        self.assertEqual(summary["blender_returncode"], 139)
+        self.assertNotIn("FAIL:", out)
+        self.assertIn("Blender crashed hard", err)
+        self.assertIn("Segmentation fault", err)
+
+    def test_json_mode_subprocess_oserror_is_clean_json_failure(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out, "--json"],
+            side_effect=FileNotFoundError("missing binary"),
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertIn("could not start Blender", summary["error"])
+        self.assertIsNone(summary["blender_returncode"])
+
+    def test_diagnose_only_no_report_prints_json_and_returns_one(self):
+        code, out, err, _ = self._run(
+            [self.script, "--out", self.out, "--diagnose-only"],
+            stdout="Blender crashed hard", stderr="Segmentation fault", returncode=139,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["stage"], "preflight")
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["build"])
+        self.assertIn("no report from Blender", summary["error"])
+        self.assertNotIn("FAIL:", out)
+        self.assertIn("Blender crashed hard", err)
+
+    def test_diagnose_only_nonzero_blender_exit_marks_failure(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out, "--diagnose-only"],
+            report=_harness_report(), returncode=2,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertIn("blender_exit", summary["failed"])
+        self.assertEqual(summary["blender_returncode"], 2)
+
     def test_default_out_dir_uses_script_stem(self):
         fake = mock.Mock(stdout=_output(_harness_report()), stderr="", returncode=0)
         with mock.patch.object(run, "find_blender", return_value="/bin/blender"), \
@@ -379,6 +564,27 @@ class MainTests(unittest.TestCase):
             code = run.main()
         self.assertEqual(code, 0)
         self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "out", "model", "report.json")))
+
+
+class WriteReportTests(unittest.TestCase):
+    def test_writes_indented_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error = run.write_report(tmp, {"ok": True, "error": None})
+            self.assertIsNone(error)
+            with open(os.path.join(tmp, "report.json"), encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle), {"ok": True, "error": None})
+
+    def test_open_error_returns_message_instead_of_raising(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch("builtins.open", side_effect=OSError("disk full")):
+            error = run.write_report(tmp, {"ok": True})
+        self.assertIn("could not write report.json", error)
+        self.assertIn("disk full", error)
+
+    def test_unserializable_report_returns_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error = run.write_report(tmp, {"bad": {1, 2}})
+        self.assertIn("could not write report.json", error)
 
 
 @unittest.skipUnless(BLENDER, "Blender binary not found")
