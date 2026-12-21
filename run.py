@@ -49,16 +49,61 @@ def find_blender(explicit):
     raise SystemExit("Blender not found. Pass --blender /path/to/blender or set BLENDER_BIN.")
 
 
+def _as_text(value):
+    """Turn subprocess output into text without raising on bad bytes."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _reject_constant(token):
+    raise ValueError(f"non-finite JSON number: {token}")
+
+
+def _has_nonfinite(value):
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_has_nonfinite(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_nonfinite(item) for item in value)
+    return False
+
+
+def _json_safe(value):
+    """Copy JSON data with non-finite floats replaced by null."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _print_json(payload):
+    print(json.dumps(_json_safe(payload), indent=2, allow_nan=False))
+
+
 def parse_report(output):
     """Return the report dict between the markers, or None when it is missing or broken."""
-    if not output or MARK_BEGIN not in output or MARK_END not in output:
+    if isinstance(output, (bytes, bytearray)):
+        try:
+            output = bytes(output).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(output, str) or not output or MARK_BEGIN not in output or MARK_END not in output:
         return None
     chunk = output.split(MARK_BEGIN, 1)[1].split(MARK_END, 1)[0].strip()
     try:
-        data = json.loads(chunk)
-    except json.JSONDecodeError:
+        data = json.loads(chunk, parse_constant=_reject_constant)
+    except (json.JSONDecodeError, TypeError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict) or _has_nonfinite(data):
+        return None
+    return data
 
 
 def validate_args(args):
@@ -69,7 +114,7 @@ def validate_args(args):
 def _number(value, default=0.0):
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
 
@@ -78,15 +123,18 @@ def write_report(out_dir, report):
     """Write report.json. Returns an error message, or None on success."""
     path = os.path.join(out_dir, "report.json")
     try:
+        text = json.dumps(report, indent=2, allow_nan=False)
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=2)
-    except (OSError, TypeError, ValueError) as exc:
+            handle.write(text)
+    except (OSError, TypeError, ValueError, UnicodeError) as exc:
         return f"could not write report.json: {exc}"
     return None
 
 
 def run_json_summary(report, out_dir, script, returncode, wall_time):
     """Build the clean JSON summary printed by --json."""
+    if not isinstance(report, dict):
+        report = {}
     checks = report.get("checks") if isinstance(report.get("checks"), dict) else {}
     failed = [name for name, value in checks.items() if not value]
     ok = (
@@ -95,7 +143,7 @@ def run_json_summary(report, out_dir, script, returncode, wall_time):
         and not failed
         and returncode in (0, None)
     )
-    return {
+    return _json_safe({
         "stage": "run",
         "script": script,
         "out_dir": out_dir,
@@ -109,8 +157,8 @@ def run_json_summary(report, out_dir, script, returncode, wall_time):
         "layout": report.get("layout") if isinstance(report.get("layout"), dict) else {},
         "renders": report.get("renders") if isinstance(report.get("renders"), list) else [],
         "blender_returncode": returncode,
-        "seconds": wall_time,
-    }
+        "seconds": _number(wall_time),
+    })
 
 
 def _error_summary(script, out_dir, error, returncode):
@@ -197,8 +245,16 @@ def print_summary(report, out_dir, script, blender_returncode=None):
         print("  OK")
 
 
+class _RunArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    raw_argv = list(sys.argv[1:])
+    json_mode = "--json" in raw_argv
+    diagnose_mode = "--diagnose-only" in raw_argv
+    parser = _RunArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("script", help="Blender bpy build script to run")
     parser.add_argument("--out", help="output folder (default: ai-loop/out/<script name>)")
     parser.add_argument("--blender", help="path to the Blender binary")
@@ -209,26 +265,62 @@ def main():
                         help="print only a compact pre-flight JSON (build, on_ground, upright, connected, overlaps)")
     parser.add_argument("--json", action="store_true",
                         help="print one clean JSON summary instead of the human-readable report")
-    args = parser.parse_args()
-    validate_args(args)
+    try:
+        args = parser.parse_args()
+    except ValueError as exc:
+        if json_mode or diagnose_mode:
+            script = os.path.abspath(raw_argv[0]) if raw_argv and not raw_argv[0].startswith("-") else ""
+            if diagnose_mode:
+                _print_json(_preflight_error(script, "", str(exc)))
+            else:
+                _print_json(_error_summary(script, "", str(exc), None))
+            return 1
+        parser.print_usage(sys.stderr)
+        parser.exit(2, f"{parser.prog}: error: {exc}\n")
 
     script = os.path.abspath(args.script)
-    if not os.path.exists(script):
-        raise SystemExit(f"build script not found: {script}")
-    blender = find_blender(args.blender)
     stem = os.path.splitext(os.path.basename(script))[0]
     out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", stem)
+
+    def fail(message, returncode=None):
+        if args.diagnose_only:
+            _print_json(_preflight_error(script, out_dir, message))
+        elif args.json:
+            _print_json(_error_summary(script, out_dir, message, returncode))
+        else:
+            print(f"FAIL: {message}")
+        return 1
+
+    def stop(message):
+        if args.diagnose_only or args.json:
+            return fail(message)
+        raise SystemExit(message)
+
+    try:
+        validate_args(args)
+    except SystemExit as exc:
+        message = str(exc) or "invalid command line arguments"
+        if args.diagnose_only or args.json:
+            return fail(message)
+        raise
+
+    if not os.path.isfile(script):
+        return stop(f"build script not found: {script}")
+    try:
+        blender = find_blender(args.blender)
+    except SystemExit as exc:
+        return stop(str(exc) or "Blender not found")
     try:
         os.makedirs(out_dir, exist_ok=True)
     except OSError as exc:
-        raise SystemExit(f"cannot create output folder {out_dir}: {exc}") from exc
+        return stop(f"cannot create output folder {out_dir}: {exc}")
 
     report_path = os.path.join(out_dir, "report.json")
     try:
         if os.path.exists(report_path):
             os.remove(report_path)
     except OSError as exc:
-        raise SystemExit(f"cannot replace report file {report_path}: {exc}") from exc
+        return stop(f"cannot replace report file {report_path}: {exc}")
 
     harness = os.path.join(HERE, "blender_harness.py")
     cmd = [
@@ -242,13 +334,13 @@ def main():
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=args.timeout)
         returncode = proc.returncode
-        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        output = _as_text(proc.stdout) + "\n" + _as_text(proc.stderr)
     except subprocess.TimeoutExpired as exc:
-        partial_stdout = exc.stdout if isinstance(exc.stdout, str) else ""
-        partial_stderr = exc.stderr if isinstance(exc.stderr, str) else ""
-        output = partial_stdout + "\n" + partial_stderr
+        output = _as_text(exc.stdout) + "\n" + _as_text(exc.stderr)
         start_error = f"Blender timed out after {args.timeout}s"
-    except OSError as exc:
+    except UnicodeError as exc:
+        start_error = f"could not decode Blender output: {exc}"
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         start_error = f"could not start Blender: {exc}"
 
     report = parse_report(output)
@@ -262,25 +354,11 @@ def main():
         )
         if output.strip():
             print(output[-3000:], file=sys.stderr)
-        if args.diagnose_only:
-            print(json.dumps(_preflight_error(script, out_dir, message), indent=2))
-            return 1
-        if args.json:
-            print(json.dumps(_error_summary(script, out_dir, message, returncode), indent=2))
-            return 1
-        print(f"FAIL: {message}")
-        return 1
+        return fail(message, returncode)
 
     write_error = write_report(out_dir, report)
     if write_error:
-        if args.diagnose_only:
-            print(json.dumps(_preflight_error(script, out_dir, write_error), indent=2))
-            return 1
-        if args.json:
-            print(json.dumps(_error_summary(script, out_dir, write_error, returncode), indent=2))
-            return 1
-        print(f"FAIL: {write_error}")
-        return 1
+        return fail(write_error, returncode)
 
     if args.diagnose_only:
         summary = geometry_diag.preflight_report(report)
@@ -290,13 +368,13 @@ def main():
             summary["ok"] = False
             summary["failed"] = list(summary.get("failed") or []) + ["blender_exit"]
             summary["blender_returncode"] = returncode
-        print(json.dumps(summary, indent=2))
+        _print_json(summary)
         return 0 if summary["ok"] else 1
 
     wall_time = round(time.time() - start, 2)
     summary = run_json_summary(report, out_dir, script, returncode, wall_time)
     if args.json:
-        print(json.dumps(summary, indent=2))
+        _print_json(summary)
         return 0 if summary["ok"] else 1
 
     print_summary(report, out_dir, script, returncode)

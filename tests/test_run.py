@@ -174,6 +174,27 @@ class ParseReportTests(unittest.TestCase):
     def test_empty_or_none_output_is_rejected(self):
         self.assertIsNone(run.parse_report(""))
         self.assertIsNone(run.parse_report(None))
+        self.assertIsNone(run.parse_report(123))
+
+    def test_bytes_output_and_non_utf8_bytes_are_handled(self):
+        report = {"ok": True, "warnings": ["Größe"]}
+        text = _output(report)
+        self.assertEqual(run.parse_report(text.encode("utf-8")), report)
+        broken = (run.MARK_BEGIN + "\n" + json.dumps(report) + "\n" + run.MARK_END).encode("utf-8")
+        broken = broken.replace(b"Gr", b"\xff\xfe")
+        self.assertIsNone(run.parse_report(broken))
+
+    def test_non_finite_report_values_are_rejected(self):
+        for raw in (
+            '{"ok": true, "z_min": NaN}',
+            '{"ok": true, "value": Infinity}',
+            '{"ok": true, "value": -Infinity}',
+            '{"ok": true, "value": 1e999}',
+            '{"ok": true, "layout": {"z_min": NaN}}',
+        ):
+            with self.subTest(raw=raw):
+                text = run.MARK_BEGIN + "\n" + raw + "\n" + run.MARK_END
+                self.assertIsNone(run.parse_report(text))
 
 
 class PrintSummaryTests(unittest.TestCase):
@@ -255,6 +276,17 @@ class PrintSummaryTests(unittest.TestCase):
         self.assertIn("objects:    2 (1, None)", text)
         self.assertIn("dimensions: 0.000 x 0.000 x 0.000 m", text)
         self.assertIn("  OK", text)
+
+    def test_non_finite_numbers_in_summary_do_not_crash(self):
+        text = self._summary(
+            _harness_report(dimensions=[float("nan"), float("inf"), 1.0],
+                            seconds=float("inf"),
+                            layout={"z_min": float("nan"), "z_max": float("inf"),
+                                    "on_ground": False, "support": {"inverted_support": False}}),
+        )
+        self.assertIn("dimensions: 0.000 x 0.000 x 1.000 m", text)
+        self.assertIn("time:       0.0 s", text)
+        self.assertIn("z_min=0.000 m, z_max=0.000 m", text)
 
 
 class MainTests(unittest.TestCase):
@@ -554,6 +586,92 @@ class MainTests(unittest.TestCase):
         self.assertIn("blender_exit", summary["failed"])
         self.assertEqual(summary["blender_returncode"], 2)
 
+    def test_json_mode_invalid_numeric_args_return_clean_json(self):
+        cases = [
+            (["--res", "0"], "--res"),
+            (["--samples", "-1"], "--samples"),
+            (["--timeout", "0"], "--timeout"),
+            (["--res", "abc"], "invalid int value"),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                code, out, _, fake_run = self._run(
+                    [self.script, "--out", self.out, "--json", *extra],
+                )
+                self.assertEqual(code, 1)
+                summary = json.loads(out)
+                self.assertFalse(summary["ok"])
+                self.assertIn(expected, summary["error"])
+                fake_run.assert_not_called()
+
+    def test_non_json_invalid_numeric_arg_exits_before_blender(self):
+        code, _, _, fake_run = self._run([self.script, "--res", "abc"])
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(code.code, 2)
+        fake_run.assert_not_called()
+
+    def test_json_mode_missing_script_returns_clean_json(self):
+        missing = os.path.join(self.tmp.name, "nope.py")
+        code, out, _, fake_run = self._run([missing, "--json"])
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertIn("build script not found", summary["error"])
+        fake_run.assert_not_called()
+
+    def test_json_mode_missing_blender_returns_clean_json(self):
+        with mock.patch.object(run, "find_blender", side_effect=SystemExit("Blender not found.")), \
+             mock.patch.object(run.sys, "argv", ["run.py", self.script, "--out", self.out, "--json"]), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+             mock.patch("sys.stderr", new_callable=io.StringIO):
+            code = run.main()
+        self.assertEqual(code, 1)
+        summary = json.loads(out.getvalue())
+        self.assertIn("Blender not found", summary["error"])
+
+    def test_json_mode_out_folder_file_returns_clean_json(self):
+        with open(self.out, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        code, out, _, fake_run = self._run([self.script, "--out", self.out, "--json"])
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertIn("cannot create output folder", summary["error"])
+        fake_run.assert_not_called()
+
+    def test_json_mode_decode_and_value_errors_are_clean_json(self):
+        cases = [
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte"), "could not decode Blender output"),
+            (ValueError("embedded null byte"), "could not start Blender"),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=type(exc).__name__):
+                code, out, _, _ = self._run(
+                    [self.script, "--out", self.out, "--json"], side_effect=exc,
+                )
+                self.assertEqual(code, 1)
+                summary = json.loads(out)
+                self.assertFalse(summary["ok"])
+                self.assertIn(expected, summary["error"])
+
+    def test_non_finite_report_between_markers_is_rejected_cleanly(self):
+        code, out, _, _ = self._run(
+            [self.script, "--out", self.out, "--json"],
+            stdout=run.MARK_BEGIN + '\n{"ok": true, "value": NaN}\n' + run.MARK_END,
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertIn("no report from Blender", summary["error"])
+
+    def test_diagnose_only_invalid_args_return_clean_json(self):
+        code, out, _, fake_run = self._run(
+            [self.script, "--out", self.out, "--diagnose-only", "--res", "0"],
+        )
+        self.assertEqual(code, 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["stage"], "preflight")
+        self.assertIn("--res", summary["error"])
+        fake_run.assert_not_called()
+
     def test_default_out_dir_uses_script_stem(self):
         fake = mock.Mock(stdout=_output(_harness_report()), stderr="", returncode=0)
         with mock.patch.object(run, "find_blender", return_value="/bin/blender"), \
@@ -585,6 +703,13 @@ class WriteReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             error = run.write_report(tmp, {"bad": {1, 2}})
         self.assertIn("could not write report.json", error)
+
+    def test_non_finite_report_returns_message_instead_of_invalid_json(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                error = run.write_report(tmp, {"ok": True, "layout": {"z_min": value}})
+                self.assertIn("could not write report.json", error)
+                self.assertFalse(os.path.exists(os.path.join(tmp, "report.json")))
 
 
 @unittest.skipUnless(BLENDER, "Blender binary not found")

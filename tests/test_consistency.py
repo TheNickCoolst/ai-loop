@@ -57,6 +57,20 @@ class HelpFlagConsistencyTests(unittest.TestCase):
         self.assertIn("not valid UTF-8", readme)
         self.assertIn("missing render files", readme)
 
+    def test_docs_mention_hardening_for_run_batch_harness_and_autopr(self):
+        readme = _read("README.md")
+        for phrase in (
+            "rejects non-finite numbers",
+            "invalid numeric args",
+            "clean `--json` errors",
+            "Invalid glob patterns",
+            "non-finite vertex coordinates",
+            "embedded null bytes",
+            "strict JSON",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, readme)
+
     def test_external_flags_are_real_readme_examples(self):
         readme = _read("README.md")
         for flag in sorted(EXTERNAL_FLAGS):
