@@ -125,7 +125,7 @@ python3 ai-loop/batch_preflight.py "my_models/*.py" --json --out ai-loop/out/pre
 
 ## Build from a text description
 
-`from_text.py` builds a model from a text description. It needs a language model.
+`from_text.py` builds a model from a text description. It needs a language model. The first prompt asks for a correct layout (stands on Z = 0, right way up, no floating part). The repair loop passes the measured layout facts and the vision judge to every round: `tests/test_e2e.py` runs this full cycle against a local fake OpenAI server (text LLM + vision judge, Blender mocked) from a broken layout in round 1 to a passing model in round 2.
 
 The vision judge (`judge.py`, used by `loop.py --judge-model` and `from_text.py`) gets the measured layout facts with the prompt when a report is available: `on_ground`, `upright`, `connected`, the floating parts with their move hint and the number of overlapping part pairs. The prompt says to trust these numbers over a guess from the image, so the judge does not claim a floating or upside-down model looks fine. `judge.py --report report.json` passes the layout facts on the command line.
 
