@@ -38,6 +38,8 @@ run = _load("ai_errors_run", "run.py")
 batch = _load("ai_errors_batch", "batch_preflight.py")
 llm_client = _load("ai_errors_llm_client", "llm_client.py")
 repair_prompts = _load("ai_errors_repair_prompts", "repair_prompts.py")
+from_text = _load("ai_errors_from_text", "from_text.py")
+geometry_diag = _load("ai_errors_geometry_diag", "geometry_diag.py")
 
 SCRIPT = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
 
@@ -638,6 +640,100 @@ class LlmClientEdgeCaseTests(unittest.TestCase):
                 llm_client.chat_completion(self._cfg(), "sys", "user")
         self.assertEqual(calls["n"], 3)
         self.assertIn("read timed out", str(ctx.exception))
+
+
+class FromTextProcessEdgeTests(unittest.TestCase):
+    GOOD_CODE = "import bpy\nbpy.ops.mesh.primitive_cube_add()\n"
+
+    def _run_json(self, fake_run):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            argv = ["from_text.py", "a mug", "--out", out, "--llm-url", "http://x/v1",
+                    "--llm-model", "m", "--json"]
+            with mock.patch.object(from_text.sys, "argv", argv), \
+                    mock.patch.object(from_text, "generate_script",
+                                      return_value=(self.GOOD_CODE, None)), \
+                    mock.patch.object(from_text.subprocess, "run", side_effect=fake_run), \
+                    redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                rc = from_text.main()
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_non_utf8_loop_output_is_replaced_and_stdout_stays_json(self):
+        def fake_run(cmd, *args, **kwargs):
+            return types.SimpleNamespace(returncode=0, stdout=b"loop bad \xff output\n",
+                                         stderr=b"loop bad \xfe error\n")
+
+        rc, out, err = self._run_json(fake_run)
+        self.assertEqual(rc, 0)
+        summary = json.loads(out)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertIn("\ufffd", err)
+        self.assertIn("loop bad", err)
+        self.assertNotIn("loop bad", out)
+
+    def test_decode_error_is_clean_json_failure(self):
+        def fake_run(cmd, *args, **kwargs):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")
+
+        rc, out, err = self._run_json(fake_run)
+        self.assertEqual(rc, 1)
+        summary = json.loads(out)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["failed"], ["loop"])
+        self.assertIn("could not decode loop.py output", summary["error"])
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("FAIL:", out)
+
+    def test_write_text_file_catches_unicode_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            error = from_text.write_text_file(os.path.join(tmp, "bad.txt"), "bad \ud800")
+        self.assertIn("could not write", error)
+
+
+class GeometryDiagEdgeErrorsTests(unittest.TestCase):
+    def test_preflight_report_with_non_finite_values_is_strict_json(self):
+        summary = geometry_diag.preflight_report({
+            "error": None,
+            "objects": ["A"],
+            "checks": {"has_mesh": True, "on_ground": True},
+            "dimensions": [float("nan"), float("inf"), 1.0],
+            "layout": {
+                "z_min": float("nan"), "z_max": float("inf"),
+                "floating_parts": [{"name": "Top", "gap": float("inf"), "move": None}],
+                "overlaps": [{"a": "A", "b": "B", "ratio": float("nan"), "size_ratio": 0.1}],
+                "support": {"inverted_support": True, "band_fraction": float("nan")},
+                "shells": [{"name": "A"}],
+            },
+        })
+        json.dumps(summary, allow_nan=False)
+        self.assertEqual(summary["layout"]["deep_overlaps"], [])
+        self.assertIsNone(summary["dimensions"][0])
+        self.assertIsNone(summary["layout"]["floating_parts"][0]["gap"])
+
+    def test_diagnose_and_warnings_ignore_malformed_non_finite_inputs(self):
+        shells = [
+            None, "bad",
+            {"name": "NaN", "bbox_min": [float("nan"), 0, 0], "bbox_max": [1, 1, 1]},
+            {"name": "Box", "bbox_min": [0, 0, 0], "bbox_max": [1, 1, 1]},
+        ]
+        layout = geometry_diag.diagnose([float("nan"), 0, float("inf")],
+                                        [1, float("-inf"), 1], shells,
+                                        ground_tol=float("nan"), ground_tol_ratio="bad")
+        json.dumps(layout, allow_nan=False)
+        warnings = geometry_diag.layout_warnings(layout)
+        json.dumps(warnings, allow_nan=False)
+        self.assertIsNone(re.search(r"(?i)\b(nan|inf)\b", "\n".join(warnings)))
+        bad_layout = {
+            "shells": [{}], "z_min": float("nan"),
+            "support": {"inverted_support": True, "band_fraction": float("nan"),
+                        "bottom_area": float("inf"), "bottom_parts": None,
+                        "top_area": None, "top_parts": float("nan")},
+            "floating_parts": "not a list", "overlaps": 42,
+        }
+        bad_warnings = geometry_diag.layout_warnings(bad_layout)
+        json.dumps(bad_warnings, allow_nan=False)
+        self.assertIsNone(re.search(r"(?i)\b(nan|inf)\b", "\n".join(bad_warnings)))
 
 
 class SubprocessNonUtf8Tests(unittest.TestCase):

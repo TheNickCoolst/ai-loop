@@ -22,6 +22,7 @@ are written to stderr.
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -43,7 +44,30 @@ Layout rules: Z is up and the ground plane is Z = 0. The model must stand on the
 Answer with one fenced ```python code block that contains the complete script and nothing else."""
 
 
+def _as_text(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _json_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _print_json(payload):
+    print(json.dumps(_json_safe(payload), indent=2, allow_nan=False))
+
+
 def slugify(text):
+    text = str(text or "")
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     return slug[:40].strip("-") or "model"
 
@@ -73,7 +97,7 @@ def write_text_file(path, text):
     try:
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(text)
-    except OSError as exc:
+    except (OSError, UnicodeError, TypeError) as exc:
         return f"could not write {path}: {exc}"
     return None
 
@@ -83,11 +107,12 @@ def json_summary(args, out_dir, cfg, judge_model, *, start_script=None,
     """Build the clean JSON summary printed by --json."""
     failed = list(failed)
     ok = error is None and loop_returncode == 0 and not failed
-    return {
+    model = cfg.get("model", "") if isinstance(cfg, dict) else ""
+    return _json_safe({
         "stage": "from_text",
         "description": args.description,
         "out_dir": out_dir,
-        "model": cfg.get("model", "") if isinstance(cfg, dict) else "",
+        "model": model if isinstance(model, str) else str(model),
         "judge_model": judge_model or None,
         "start_script": start_script,
         "loop_returncode": loop_returncode,
@@ -95,11 +120,18 @@ def json_summary(args, out_dir, cfg, judge_model, *, start_script=None,
         "failed": failed,
         "error": error,
         "message": "completed" if ok else (error or "failed"),
-    }
+    })
+
+
+class _FromTextArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    raw_argv = list(sys.argv[1:])
+    json_mode = "--json" in raw_argv
+    parser = _FromTextArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("description", help="text description of the model")
     parser.add_argument("--out", help="output folder (default: ai-loop/out/text-<slug>)")
     parser.add_argument("--max-rounds", type=int, default=5, help="maximum Blender runs in the repair loop (default 5)")
@@ -116,19 +148,48 @@ def main():
     parser.add_argument("--min-score", type=int, default=7, help="vision judge score needed to pass (default 7)")
     parser.add_argument("--json", action="store_true",
                         help="print one clean JSON summary on stdout; progress lines go to stderr")
-    args = parser.parse_args()
-    loop.validate_args(args)
+    try:
+        args = parser.parse_args()
+    except ValueError as exc:
+        if json_mode:
+            description = raw_argv[0] if raw_argv and not raw_argv[0].startswith("-") else ""
+            _print_json({
+                "stage": "from_text", "description": description, "out_dir": "",
+                "model": "", "judge_model": None, "start_script": None,
+                "loop_returncode": None, "ok": False, "failed": ["config"],
+                "error": str(exc), "message": str(exc),
+            })
+            return 1
+        parser.print_usage(sys.stderr)
+        parser.exit(2, f"{parser.prog}: error: {exc}\n")
+    try:
+        loop.validate_args(args)
+    except SystemExit as exc:
+        if json_mode:
+            message = str(exc) or "invalid command line arguments"
+            out_dir = os.path.abspath(args.out) if args.out else os.path.join(
+                HERE, "out", "text-" + slugify(args.description))
+            _print_json({
+                "stage": "from_text", "description": args.description, "out_dir": out_dir,
+                "model": args.llm_model or os.environ.get("BLENDER_AI_LLM_MODEL", ""),
+                "judge_model": args.judge_model or os.environ.get("BLENDER_AI_VISION_MODEL", "") or None,
+                "start_script": None, "loop_returncode": None, "ok": False,
+                "failed": ["config"], "error": message, "message": message,
+            })
+            return 1
+        raise
 
     def say(message):
         print(message, file=sys.stderr if args.json else sys.stdout, flush=True)
 
     def fail(out_dir, cfg, judge_model, failed, error, start_script=None, loop_rc=None):
         if args.json:
+            print(f"FAIL: {error}", file=sys.stderr, flush=True)
             summary = json_summary(
                 args, out_dir, cfg, judge_model, start_script=start_script,
                 loop_returncode=loop_rc, failed=failed, error=error,
             )
-            print(json.dumps(summary, indent=2))
+            _print_json(summary)
         else:
             print(f"FAIL: {error}")
         return 1
@@ -206,12 +267,15 @@ def main():
     try:
         if args.json:
             proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-            child_output = (proc.stdout or "") + (proc.stderr or "")
+            child_output = _as_text(proc.stdout) + _as_text(proc.stderr)
             if child_output:
                 print(child_output, file=sys.stderr, end="" if child_output.endswith("\n") else "\n")
         else:
             proc = subprocess.run(cmd)
-    except OSError as exc:
+    except UnicodeError as exc:
+        return fail(out_dir, cfg, judge_model, ["loop"], f"could not decode loop.py output: {exc}",
+                    start_script=start_path)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return fail(out_dir, cfg, judge_model, ["loop"], f"could not start loop.py: {exc}",
                     start_script=start_path)
 
@@ -224,7 +288,7 @@ def main():
         summary = json_summary(
             args, out_dir, cfg, judge_model, start_script=start_path, loop_returncode=loop_rc,
         )
-        print(json.dumps(summary, indent=2))
+        _print_json(summary)
     return 0
 
 

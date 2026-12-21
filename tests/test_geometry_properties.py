@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import unittest
 
@@ -282,6 +283,114 @@ class DiagnoseInvariantTests(unittest.TestCase):
             )
             if geometry_diag.boxes_touch(a, b, low):
                 self.assertTrue(geometry_diag.boxes_touch(a, b, high))
+
+
+class MalformedInputHardeningTests(unittest.TestCase):
+    def test_diagnose_handles_bad_shells_bboxes_and_options(self):
+        valid = _box("Valid", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+        huge = {"name": "Huge", "bbox_min": [0, 0, 0], "bbox_max": [10 ** 1000, 1, 1]}
+        bad_shells = [
+            None, "bad", 42, {"name": "NaN", "bbox_min": [float("nan"), 0, 0],
+                               "bbox_max": [1, 1, 1]}, huge, valid,
+        ]
+        bad_inputs = [
+            (bad_shells, [float("nan"), 0.0, float("inf")], [1.0, float("-inf"), 1.0]),
+            (valid, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            (None, None, None),
+            ("not shells", [0, 0, 0], [1, 1, 1]),
+            (42, [0, 0, 0], [1, 1, 1]),
+        ]
+        for shells, lo, hi in bad_inputs:
+            with self.subTest(shells=type(shells).__name__):
+                layout = geometry_diag.diagnose(
+                    lo, hi, shells, ground_tol=float("nan"),
+                    ground_tol_ratio="bad", max_shells="bad",
+                )
+                _strict_json(layout)
+                _assert_finite(self, layout)
+                self.assertIsInstance(layout, dict)
+
+    def test_diagnose_accepts_generator_shells_and_bad_tolerance(self):
+        shells = [
+            _box("Base", [0, 0, 0], [1, 1, 0.2]),
+            _box("Top", [0.25, 0.25, 0.5], [0.75, 0.75, 0.8]),
+        ]
+        layout = geometry_diag.diagnose([0, 0, 0], [1, 1, 0.8], (shell for shell in shells))
+        _strict_json(layout)
+        self.assertEqual(layout["support"]["parts"], 2)
+        connectivity = geometry_diag.diagnose_connectivity(
+            shells, None, None, tolerance=float("nan")
+        )
+        _strict_json(connectivity)
+        _assert_finite(self, connectivity)
+        self.assertTrue(connectivity["evaluated"])
+        support = geometry_diag.diagnose_support(
+            shells, None, None, band_fraction=float("nan"), min_parts="bad"
+        )
+        _strict_json(support)
+        _assert_finite(self, support)
+        self.assertEqual(support["band_fraction"], 0.15)
+        self.assertEqual(geometry_diag.find_overlaps(42), [])
+
+    def test_layout_warnings_reject_non_dict_and_nonfinite_values(self):
+        for bad in (None, [], "layout", 7, {"shells": [], "floating_parts": "bad"}):
+            with self.subTest(bad=bad):
+                warnings = geometry_diag.layout_warnings(bad)
+                self.assertIsInstance(warnings, list)
+                _strict_json(warnings)
+        layout = {
+            "shells": [{"name": "A"}],
+            "z_min": float("nan"),
+            "support": {
+                "inverted_support": True, "band_fraction": float("nan"),
+                "bottom_area": float("inf"), "bottom_parts": float("nan"),
+                "top_area": float("nan"), "top_parts": None,
+            },
+            "floating_parts": [
+                {"name": "Top", "gap": float("nan"), "toward": None, "move": None},
+                "bad",
+            ],
+            "overlaps": [
+                {"a": "A", "b": "B", "volume": float("inf"),
+                 "ratio": float("nan"), "size_ratio": float("nan")},
+            ],
+        }
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertIsInstance(warnings, list)
+        _strict_json(warnings)
+        self.assertIsNone(re.search(r"(?i)\b(nan|inf)\b", "\n".join(warnings)))
+
+    def test_preflight_report_survives_malformed_and_non_finite_inputs(self):
+        for bad in (None, [], "report", 7):
+            with self.subTest(bad=bad):
+                summary = geometry_diag.preflight_report(bad)
+                _strict_json(summary)
+                _assert_finite(self, summary)
+                self.assertEqual(summary["stage"], "preflight")
+        report = {
+            "error": None,
+            "objects": ["A"],
+            "checks": ["bad"],
+            "dimensions": [float("nan"), float("inf"), 1.0],
+            "layout": {
+                "z_min": float("nan"), "z_max": float("inf"),
+                "support": ["bad"],
+                "floating_parts": [
+                    {"name": "Top", "gap": float("inf"), "move": None},
+                ],
+                "overlaps": [
+                    {"a": "A", "b": "B", "ratio": "bad", "size_ratio": float("nan")},
+                    {"a": "C", "b": "D", "ratio": 0.9, "size_ratio": 0.2},
+                ],
+            },
+        }
+        summary = geometry_diag.preflight_report(report)
+        _strict_json(summary)
+        _assert_finite(self, summary)
+        self.assertEqual(summary["layout"]["deep_overlaps"][0]["a"], "C")
+        self.assertEqual(len(summary["layout"]["deep_overlaps"]), 1)
+        self.assertEqual(summary["layout"]["overlap_pairs"], 2)
+        self.assertIn("overlaps", summary["failed"])
 
 
 if __name__ == "__main__":

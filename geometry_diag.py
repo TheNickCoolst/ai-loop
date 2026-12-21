@@ -28,15 +28,27 @@ INVERTED_MIN_AREA_RATIO = 4.0
 def _finite(value, default=0.0):
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
+
+
+def _json_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    return str(value)
 
 
 def _bbox_value(vector, axis):
     try:
         value = vector[axis]
-    except (TypeError, IndexError, KeyError):
+    except (TypeError, IndexError, KeyError, AttributeError):
         return 0.0
     return _finite(value)
 
@@ -54,7 +66,7 @@ def _normalize_bounds(shell):
     try:
         mins = [float(value) for value in mn[:3]]
         maxs = [float(value) for value in mx[:3]]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not all(math.isfinite(value) for value in mins + maxs):
         return None
@@ -65,8 +77,14 @@ def _normalize_bounds(shell):
 
 def _normalize_shells(shells):
     """Return shells with finite, ordered bbox bounds; malformed entries are skipped."""
+    if shells is None:
+        return []
+    try:
+        items = list(shells)
+    except TypeError:
+        return []
     normalized = []
-    for index, shell in enumerate(shells or []):
+    for index, shell in enumerate(items):
         bounds = _normalize_bounds(shell)
         if bounds is None:
             continue
@@ -176,6 +194,10 @@ def diagnose_support(
     Models with fewer than 3 parts (a mug with a handle) are not judged.
     """
     shells = _normalize_shells(shells)
+    band_fraction = max(0.0, min(1.0, _finite(band_fraction, SUPPORT_BAND_FRACTION)))
+    min_parts = int(_finite(min_parts, SUPPORT_MIN_PARTS))
+    min_base_share = _finite(min_base_share, INVERTED_MIN_BASE_SHARE)
+    min_area_ratio = _finite(min_area_ratio, INVERTED_MIN_AREA_RATIO)
     result = {
         "band_fraction": _r(band_fraction, 2),
         "parts": len(shells),
@@ -220,7 +242,8 @@ def _support_band_metrics(shells, bbox_min, bbox_max, band_fraction):
     footprint = max(0.0, xy_max[0] - xy_min[0]) * max(0.0, xy_max[1] - xy_min[1])
     if footprint <= 0.0:
         return None
-    band = height * float(band_fraction)
+    band_fraction = max(0.0, min(1.0, _finite(band_fraction, SUPPORT_BAND_FRACTION)))
+    band = height * band_fraction
     bottom_parts, bottom_area = _band_support(shells, z_min, z_min + band, xy_min, xy_max)
     top_parts, top_area = _band_support(shells, z_max - band, z_max, xy_min, xy_max)
     return {
@@ -364,16 +387,16 @@ def diagnose_connectivity(shells, bbox_min, bbox_max, *, tolerance):
     it and this check stays quiet.
     """
     shells = _normalize_shells(shells)
+    tol = max(0.0, _finite(tolerance, DEFAULT_GROUND_TOL))
     result = {
         "evaluated": False,
-        "tolerance": _r(tolerance),
+        "tolerance": _r(tol),
         "components": 0,
         "grounded_components": 0,
         "floating_parts": [],
     }
     if not shells:
         return result
-    tol = float(tolerance)
     groups = _connected_groups(shells, tol)
     grounded_groups = [indices for indices in groups
                        if any(float(shells[i]["bbox_min"][2]) <= tol for i in indices)]
@@ -426,6 +449,8 @@ def diagnose(
     max_shells=16,
 ):
     """Build the layout report from the world-space bounding box and the parts."""
+    ground_tol = max(0.0, _finite(ground_tol, DEFAULT_GROUND_TOL))
+    ground_tol_ratio = max(0.0, _finite(ground_tol_ratio, DEFAULT_GROUND_TOL_RATIO))
     shells = _normalize_shells(shells)
     if not shells:
         return _empty_layout(ground_tol)
@@ -433,7 +458,7 @@ def diagnose(
     z_min = safe_min[2]
     z_max = safe_max[2]
     height = max(0.0, z_max - z_min)
-    tolerance = max(float(ground_tol), height * float(ground_tol_ratio))
+    tolerance = max(ground_tol, height * ground_tol_ratio)
     below_ground = z_min < -tolerance
     floating = z_min > tolerance
     connectivity = diagnose_connectivity(shells, safe_min, safe_max, tolerance=tolerance)
@@ -464,8 +489,12 @@ def _safe_bbox(bbox_min, bbox_max):
 
 
 def _listed_shells(shells, max_shells):
+    try:
+        limit = max(0, int(max_shells))
+    except (TypeError, ValueError, OverflowError):
+        limit = 16
     listed = []
-    for index, shell in enumerate(shells[:max_shells]):
+    for index, shell in enumerate(shells[:limit]):
         mn = [float(v) for v in shell["bbox_min"]]
         mx = [float(v) for v in shell["bbox_max"]]
         listed.append({
@@ -491,42 +520,53 @@ def _ground_warning(layout, z_min):
 
 
 def _support_warning(layout):
-    support = layout.get("support") or {}
+    support = layout.get("support") if isinstance(layout.get("support"), dict) else {}
     if not support.get("inverted_support"):
         return None
-    percent = int(round(100 * float(support.get("band_fraction", SUPPORT_BAND_FRACTION))))
+    fraction = max(0.0, min(1.0, _finite(support.get("band_fraction"), SUPPORT_BAND_FRACTION)))
+    percent = int(round(100 * fraction))
     return (
         "inverted_support: the model looks upside down: the lowest "
         f"{percent}% of its height "
-        f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
-        f"the highest part only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
+        f"has {_finite(support.get('bottom_area'))} m^2 footprint area ({_finite(support.get('bottom_parts'))} parts), "
+        f"the highest part only {_finite(support.get('top_area'))} m^2 ({_finite(support.get('top_parts'))} parts). "
         "The big flat part (tabletop, seat) must be at the top, the small legs/feet at the bottom"
     )
 
 
+def _as_items(value):
+    if isinstance(value, (list, tuple)):
+        return value
+    return []
+
+
 def _floating_warnings(layout):
     warnings = []
-    for item in layout.get("floating_parts") or []:
+    for item in _as_items(layout.get("floating_parts")):
         if not isinstance(item, dict):
             continue
+        gap = _finite(item.get("gap"), 0.0)
         warnings.append(
             f"floating_part: {item.get('name')} touches neither the ground nor a grounded part "
-            f"(gap {item.get('gap')} m to {item.get('toward')}): {item.get('move')}"
+            f"(gap {gap} m to {item.get('toward')}): {item.get('move')}"
         )
     return warnings
 
 
 def _overlap_warnings(layout, strong_overlap_ratio, max_size_ratio):
     warnings = []
-    for item in layout.get("overlaps") or []:
+    strong_overlap_ratio = _finite(strong_overlap_ratio, DEFAULT_STRONG_OVERLAP_RATIO)
+    max_size_ratio = _finite(max_size_ratio, DEFAULT_STRONG_OVERLAP_SIZE_RATIO)
+    for item in _as_items(layout.get("overlaps")):
         if not isinstance(item, dict):
             continue
-        ratio = float(item.get("ratio", 0.0))
-        if ratio >= strong_overlap_ratio and float(item.get("size_ratio", 1.0)) <= max_size_ratio:
+        ratio = _finite(item.get("ratio", 0.0), 0.0)
+        size_ratio = _finite(item.get("size_ratio", 1.0), 1.0)
+        if ratio >= strong_overlap_ratio and size_ratio <= max_size_ratio:
             percent = int(round(100.0 * ratio))
             warnings.append(
                 f"parts {item.get('a')} and {item.get('b')} overlap deeply "
-                f"({item.get('volume')} m^3, {percent}% of the smaller part)"
+                f"({_finite(item.get('volume'))} m^3, {percent}% of the smaller part)"
             )
     return warnings
 
@@ -538,9 +578,9 @@ def layout_warnings(
 ):
     """Short human-readable warnings for a layout report."""
     warnings = []
-    if not layout or not layout.get("shells"):
+    if not isinstance(layout, dict) or not layout.get("shells"):
         return warnings
-    z_min = float(layout.get("z_min", 0.0))
+    z_min = _finite(layout.get("z_min"), 0.0)
     ground = _ground_warning(layout, z_min)
     if ground:
         warnings.append(ground)
@@ -557,17 +597,16 @@ PREFLIGHT_CHECKS = ("build", "on_ground", "upright", "connected", "overlaps")
 
 def _preflight_deep_overlaps(overlaps):
     deep = []
-    for item in overlaps:
+    for item in _as_items(overlaps):
         if not isinstance(item, dict):
             continue
-        if (
-            float(item.get("ratio", 0.0) or 0.0) >= DEFAULT_STRONG_OVERLAP_RATIO
-            and float(item.get("size_ratio", 1.0) or 1.0) <= DEFAULT_STRONG_OVERLAP_SIZE_RATIO
-        ):
+        ratio = _finite(item.get("ratio", 0.0), 0.0)
+        size_ratio = _finite(item.get("size_ratio", 1.0), 1.0)
+        if ratio >= DEFAULT_STRONG_OVERLAP_RATIO and size_ratio <= DEFAULT_STRONG_OVERLAP_SIZE_RATIO:
             deep.append({
                 "a": item.get("a"),
                 "b": item.get("b"),
-                "ratio": item.get("ratio"),
+                "ratio": ratio,
             })
     return deep
 
@@ -588,18 +627,18 @@ def _preflight_checks(built, on_ground, upright, connected, deep_overlaps):
 
 
 def _preflight_layout_facts(layout, on_ground, upright, connected, overlaps, deep_overlaps):
-    floating = layout.get("floating_parts") or []
+    floating = _as_items(layout.get("floating_parts"))
     return {
-        "z_min": layout.get("z_min"),
-        "z_max": layout.get("z_max"),
+        "z_min": _json_safe(layout.get("z_min")),
+        "z_max": _json_safe(layout.get("z_max")),
         "on_ground": on_ground,
         "upright": upright,
         "connected": connected,
         "floating_parts": [
             {
-                "name": item.get("name"),
-                "gap": item.get("gap"),
-                "move": item.get("move"),
+                "name": _json_safe(item.get("name")),
+                "gap": _json_safe(item.get("gap")),
+                "move": _json_safe(item.get("move")),
             }
             for item in floating[:8]
             if isinstance(item, dict)
@@ -623,12 +662,12 @@ def preflight_report(report):
     (floating_part) and overlaps (no deep overlap warning). Returns a small
     JSON-friendly dict with the failed check names and the key layout facts.
     """
-    report = report or {}
-    layout = report.get("layout") or {}
-    checks_in = report.get("checks") or {}
-    support = layout.get("support") or {}
-    floating = layout.get("floating_parts") or []
-    overlaps = layout.get("overlaps") or []
+    report = report if isinstance(report, dict) else {}
+    layout = report.get("layout") if isinstance(report.get("layout"), dict) else {}
+    checks_in = report.get("checks") if isinstance(report.get("checks"), dict) else {}
+    support = layout.get("support") if isinstance(layout.get("support"), dict) else {}
+    floating = _as_items(layout.get("floating_parts"))
+    overlaps = _as_items(layout.get("overlaps"))
 
     built = not report.get("error") and bool(report.get("objects") or checks_in.get("has_mesh"))
     on_ground = bool(checks_in.get("on_ground", layout.get("on_ground", False)))
@@ -644,5 +683,5 @@ def preflight_report(report):
         "layout": _preflight_layout_facts(layout, on_ground, upright, connected, overlaps, deep_overlaps),
         "warnings": layout_warnings(layout) if layout else [],
         "error": _preflight_error(report.get("error")),
-        "dimensions": report.get("dimensions", []),
+        "dimensions": _json_safe(report.get("dimensions", [])) if isinstance(report.get("dimensions"), (list, tuple)) else [],
     }

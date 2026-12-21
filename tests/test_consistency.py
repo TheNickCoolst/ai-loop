@@ -66,6 +66,8 @@ class HelpFlagConsistencyTests(unittest.TestCase):
             "Invalid glob patterns",
             "non-finite vertex coordinates",
             "embedded null bytes",
+            "decode loop.py output",
+            "layout_warnings()",
             "strict JSON",
         ):
             with self.subTest(phrase=phrase):
