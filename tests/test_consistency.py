@@ -73,6 +73,38 @@ class HelpFlagConsistencyTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, readme)
 
+    def test_cli_scripts_share_cli_util_json_helpers(self):
+        readme = _read("README.md")
+        for phrase in (
+            "cli_util.py",
+            "_as_text",
+            "_reject_constant",
+            "_has_nonfinite",
+            "_json_safe",
+            "read_utf8_json",
+            "write_utf8_json",
+            "LoopDiagnoseOnlyJsonTests",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, readme)
+        duplicate_helpers = (
+            "def _reject_constant",
+            "def _has_nonfinite",
+            "def _json_safe",
+            "def _as_text",
+            "def _print_json",
+            "def _print_json_summary",
+        )
+        for name in CLI_SCRIPTS:
+            text = _read(name)
+            with self.subTest(script=name):
+                self.assertIn("cli_util", text)
+                for helper in duplicate_helpers:
+                    self.assertNotIn(helper, text)
+        for name in ("geometry_diag.py", "repair_prompts.py", "blender_harness.py"):
+            with self.subTest(script=name):
+                self.assertNotIn("def _json_safe", _read(name))
+
     def test_external_flags_are_real_readme_examples(self):
         readme = _read("README.md")
         for flag in sorted(EXTERNAL_FLAGS):

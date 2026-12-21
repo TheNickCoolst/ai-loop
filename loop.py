@@ -45,7 +45,6 @@ Helper modules (re-exported here for existing callers):
 """
 
 import argparse
-import json
 import os
 import shutil
 import subprocess
@@ -59,6 +58,10 @@ sys.path.insert(0, HERE)
 
 import cli_util  # noqa: E402
 import geometry_diag  # noqa: E402
+
+_as_text = cli_util._as_text
+_json_safe = cli_util._json_safe
+_print_json = cli_util.print_json
 import judge as judge_mod  # noqa: E402
 from llm_client import chat_completion, extract_code  # noqa: E402
 from repair_prompts import SYSTEM_PROMPT, build_user_prompt, format_layout_prompt  # noqa: E402
@@ -87,28 +90,25 @@ def validate_args(args):
 def read_text_file(path):
     """Read a UTF-8 start script. Returns (text, None) or (None, error message)."""
     try:
-        with open(path, encoding="utf-8") as handle:
-            return handle.read(), None
-    except (OSError, UnicodeDecodeError) as exc:
+        return cli_util.read_utf8_text(path), None
+    except (OSError, UnicodeError) as exc:
         return None, f"cannot read start script {path}: {exc}"
 
 
 def write_text_file(path, text):
     """Write a UTF-8 text file. Returns an error message, or None on success."""
     try:
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
-    except OSError as exc:
+        cli_util.write_utf8_text(path, text)
+    except (OSError, UnicodeError, TypeError) as exc:
         return f"could not write {path}: {exc}"
     return None
 
 
 def write_json_file(path, data):
-    """Write indented JSON. Returns an error message, or None on success."""
+    """Write strict indented JSON. Returns an error message, or None on success."""
     try:
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2)
-    except (OSError, TypeError, ValueError) as exc:
+        cli_util.write_utf8_json(path, data, indent=2, sanitize=True)
+    except (OSError, TypeError, ValueError, UnicodeError) as exc:
         return f"could not write {path}: {exc}"
     return None
 
@@ -120,7 +120,7 @@ def json_summary(*, script, out_dir, fixer=None, judge_model=None, passed_flag=F
     failed = list(failed or [])
     ok = bool(passed_flag) and error is None
     count = len(rounds) if isinstance(rounds, (list, tuple)) else 0
-    return {
+    return _json_safe({
         "stage": "loop",
         "script": script,
         "out_dir": out_dir,
@@ -137,7 +137,7 @@ def json_summary(*, script, out_dir, fixer=None, judge_model=None, passed_flag=F
         "history": history_path,
         "error": error,
         "message": "PASS" if ok else (error or stop_reason or "FAIL"),
-    }
+    })
 
 
 def llm_fix(script_text, report, cfg, task="", history=None):
@@ -204,13 +204,13 @@ def diagnose_only(args, start_script):
             "script": start_script,
             "out_dir": out_dir,
         }
-        print(json.dumps(summary, indent=2), flush=True)
+        _print_json(summary)
         return 1
     report = run_round(round_script, round_dir, args)
     summary = geometry_diag.preflight_report(report)
     summary["script"] = start_script
     summary["out_dir"] = out_dir
-    print(json.dumps(summary, indent=2), flush=True)
+    _print_json(summary)
     return 0 if summary["ok"] else 1
 
 
@@ -231,14 +231,11 @@ def run_round(script_path, round_dir, args):
     report = None
     if os.path.exists(report_path):
         try:
-            with open(report_path, encoding="utf-8") as handle:
-                report = json.load(handle)
+            report = cli_util.read_utf8_json(report_path, require_object=True)
         except (OSError, ValueError):
             report = None
-    if not isinstance(report, dict):
-        report = None
     if report is None:
-        tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1500:]
+        tail = (_as_text(proc.stdout) + "\n" + _as_text(proc.stderr)).strip()[-1500:]
         return {"ok": False, "error": "Blender run failed without a report:\n" + tail,
                 "checks": {}, "warnings": [], "objects": [], "renders": []}
     return report
@@ -280,11 +277,11 @@ def main():
     def fail(message, failed=(), *, fixer=None, judge_model=None, stop_reason="",
              rounds=(), final_path=None, history_path=None, passed_ok=False):
         if args.json:
-            print(json.dumps(json_summary(
+            _print_json(json_summary(
                 script=start_script, out_dir=out_dir, fixer=fixer, judge_model=judge_model,
                 passed_flag=passed_ok, stop_reason=stop_reason, rounds=rounds,
                 final_path=final_path, history_path=history_path, failed=failed, error=message,
-            ), indent=2))
+            ))
         else:
             print(f"FAIL: {message}", flush=True)
         return 1
@@ -538,7 +535,7 @@ def main():
         failed=failed, error=artifact_error,
     )
     if args.json:
-        print(json.dumps(summary, indent=2))
+        _print_json(summary)
     return 0 if summary["ok"] else 1
 
 

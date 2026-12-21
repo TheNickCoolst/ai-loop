@@ -3,6 +3,10 @@
 import json
 import math
 
+import cli_util
+
+_json_safe = cli_util._json_safe
+
 SYSTEM_PROMPT = """You write or repair a Blender Python (bpy) build script that creates a 3D model.
 
 Rules for the script:
@@ -90,18 +94,6 @@ def _box_text(value):
         return "unknown, unknown, unknown"
     items = list(value[:3]) + [None] * (3 - len(value[:3]))
     return ", ".join(_fmt(item) for item in items)
-
-
-def _json_safe(value):
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (str, int, bool)) or value is None:
-        return value
-    return str(value)
 
 
 def format_layout_prompt(layout):

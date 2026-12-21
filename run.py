@@ -16,8 +16,6 @@ Blender exited with a non-zero code, or the report could not be written.
 """
 
 import argparse
-import json
-import math
 import os
 import shutil
 import subprocess
@@ -31,6 +29,10 @@ if HERE not in sys.path:
 
 import cli_util  # noqa: E402
 import geometry_diag  # noqa: E402
+_as_text = cli_util._as_text
+_json_safe = cli_util._json_safe
+_print_json = cli_util.print_json
+_number = cli_util.finite_number
 MARK_BEGIN = "===BLENDER_AI_REPORT_BEGIN==="
 MARK_END = "===BLENDER_AI_REPORT_END==="
 
@@ -49,44 +51,6 @@ def find_blender(explicit):
     raise SystemExit("Blender not found. Pass --blender /path/to/blender or set BLENDER_BIN.")
 
 
-def _as_text(value):
-    """Turn subprocess output into text without raising on bad bytes."""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, str):
-        return value
-    return ""
-
-
-def _reject_constant(token):
-    raise ValueError(f"non-finite JSON number: {token}")
-
-
-def _has_nonfinite(value):
-    if isinstance(value, float):
-        return not math.isfinite(value)
-    if isinstance(value, dict):
-        return any(_has_nonfinite(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_has_nonfinite(item) for item in value)
-    return False
-
-
-def _json_safe(value):
-    """Copy JSON data with non-finite floats replaced by null."""
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _print_json(payload):
-    print(json.dumps(_json_safe(payload), indent=2, allow_nan=False))
-
-
 def parse_report(output):
     """Return the report dict between the markers, or None when it is missing or broken."""
     if isinstance(output, (bytes, bytearray)):
@@ -98,12 +62,9 @@ def parse_report(output):
         return None
     chunk = output.split(MARK_BEGIN, 1)[1].split(MARK_END, 1)[0].strip()
     try:
-        data = json.loads(chunk, parse_constant=_reject_constant)
-    except (json.JSONDecodeError, TypeError, ValueError):
+        return cli_util.decode_json(chunk, require_object=True)
+    except ValueError:
         return None
-    if not isinstance(data, dict) or _has_nonfinite(data):
-        return None
-    return data
 
 
 def validate_args(args):
@@ -111,21 +72,11 @@ def validate_args(args):
     cli_util.require_positive(args, ("res", "samples", "timeout"))
 
 
-def _number(value, default=0.0):
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return number if math.isfinite(number) else default
-
-
 def write_report(out_dir, report):
     """Write report.json. Returns an error message, or None on success."""
     path = os.path.join(out_dir, "report.json")
     try:
-        text = json.dumps(report, indent=2, allow_nan=False)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        cli_util.write_utf8_json(path, report, indent=2)
     except (OSError, TypeError, ValueError, UnicodeError) as exc:
         return f"could not write report.json: {exc}"
     return None

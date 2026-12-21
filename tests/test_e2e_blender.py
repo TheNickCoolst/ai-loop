@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -498,6 +499,38 @@ class RealBlenderTextToModelTests(unittest.TestCase):
             for path in third["renders"]:
                 with open(path, "rb") as handle:
                     self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
+
+
+@unittest.skipUnless(BLENDER, "Blender binary not found")
+class RealBlenderLoopDiagnoseOnlyTests(unittest.TestCase):
+    def test_loop_diagnose_only_json_with_real_blender(self):
+        script = os.path.join(ROOT, "example_table.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "preflight-out")
+            env = dict(os.environ, BLENDER_BIN=BLENDER)
+            proc = subprocess.run(
+                [
+                    sys.executable, os.path.join(ROOT, "loop.py"), script,
+                    "--out", out_dir, "--diagnose-only", "--json",
+                    "--res", "64", "--samples", "2", "--timeout", "180",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=240, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["stage"], "preflight")
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["failed"], [])
+            self.assertEqual(summary["checks"], {
+                "build": True, "on_ground": True, "upright": True,
+                "connected": True, "overlaps": True,
+            })
+            self.assertEqual(summary["script"], script)
+            self.assertEqual(summary["out_dir"], out_dir)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "preflight", "build.py")))
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "history.json")))
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "final.py")))
+            json.dumps(summary, allow_nan=False)
 
 
 if __name__ == "__main__":

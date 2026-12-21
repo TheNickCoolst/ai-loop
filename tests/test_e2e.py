@@ -8,6 +8,7 @@ geometry_diag code), everything else is the real from_text / loop / judge path.
 """
 
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -445,6 +446,73 @@ class FakeOpenAITests(unittest.TestCase):
         self.assertIn("Layout rules", from_text.GENERATE_PROMPT)
         self.assertIn("no part floats", from_text.GENERATE_PROMPT)
         self.assertIn("Orientation check", loop.SYSTEM_PROMPT)
+
+
+class LoopDiagnoseOnlyJsonTests(unittest.TestCase):
+    def _run(self, report):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = os.path.join(tmp.name, "model.py")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write("import bpy\n# pre-flight model\n")
+        out_dir = os.path.join(tmp.name, "out")
+        calls = {"round": 0}
+
+        def fake_round(script_path, round_dir, args):
+            calls["round"] += 1
+            self.assertTrue(os.path.exists(script_path))
+            self.assertEqual(os.path.dirname(round_dir), out_dir)
+            return json.loads(json.dumps(report))
+
+        argv = ["loop.py", script, "--out", out_dir, "--diagnose-only", "--json"]
+        with mock.patch.object(loop, "run_round", side_effect=fake_round), \
+             mock.patch.object(loop, "pick_fixer", side_effect=AssertionError("fixer must not run")), \
+             mock.patch.object(loop.judge_mod, "judge_renders", side_effect=AssertionError("judge must not run")), \
+             mock.patch.object(loop.sys, "argv", argv), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = loop.main()
+        return code, out.getvalue(), err.getvalue(), out_dir, script, calls
+
+    def test_diagnose_only_json_passes_with_clean_output_and_no_side_artifacts(self):
+        report = make_report(clean_table_shells(), ["Top", "Leg0", "Leg1", "Leg2", "Leg3"])
+        code, stdout, stderr, out_dir, script, calls = self._run(report)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls["round"], 1)
+        self.assertEqual(stderr, "")
+        summary = json.loads(stdout)
+        self.assertEqual(summary["stage"], "preflight")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["failed"], [])
+        self.assertEqual(summary["checks"], {
+            "build": True, "on_ground": True, "upright": True,
+            "connected": True, "overlaps": True,
+        })
+        self.assertEqual(summary["script"], script)
+        self.assertEqual(summary["out_dir"], out_dir)
+        self.assertTrue(os.path.isfile(os.path.join(out_dir, "preflight", "build.py")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "history.json")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "final.py")))
+        json.dumps(summary, allow_nan=False)
+
+    def test_diagnose_only_json_fails_with_layout_hint_and_exit_one(self):
+        report = make_report(broken_table_shells(), ["Top", "Leg0", "Leg1", "Leg2", "Leg3"])
+        code, stdout, stderr, out_dir, _, calls = self._run(report)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls["round"], 1)
+        self.assertEqual(stderr, "")
+        summary = json.loads(stdout)
+        self.assertEqual(summary["stage"], "preflight")
+        self.assertFalse(summary["ok"])
+        self.assertIn("upright", summary["failed"])
+        self.assertIn("connected", summary["failed"])
+        self.assertFalse(summary["checks"]["upright"])
+        self.assertFalse(summary["checks"]["connected"])
+        moves = [item.get("move", "") for item in summary["layout"]["floating_parts"]]
+        self.assertTrue(any("move Leg" in move for move in moves), moves)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "history.json")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "final.py")))
+        json.dumps(summary, allow_nan=False)
 
 
 if __name__ == "__main__":
