@@ -1,5 +1,6 @@
 """Unit tests for the modules split out of loop.py, plus re-export checks."""
 
+import http.client
 import io
 import json
 import os
@@ -175,6 +176,82 @@ class LlmClientModuleTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 llm_client.chat_completion(self._cfg(), "sys", "user")
         self.assertIn("not valid JSON", str(ctx.exception))
+
+    def test_missing_config_raises_before_any_request(self):
+        for cfg in ({}, None, {"url": "http://x"}, {"url": "", "model": "m"}):
+            with self.subTest(cfg=cfg):
+                with mock.patch.object(llm_client.urllib.request, "urlopen",
+                                       side_effect=AssertionError("must not send")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        llm_client.chat_completion(cfg, "sys", "user")
+                self.assertIn("LLM config needs a url and a model", str(ctx.exception))
+
+    def test_timeout_is_retried_three_times(self):
+        calls = {"n": 0}
+
+        def fake_urlopen(request, timeout=0):
+            calls["n"] += 1
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(llm_client.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("timed out", str(ctx.exception))
+
+    def test_timeout_then_success(self):
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return json.dumps({"choices": [{"message": {"content": "recovered"}}]}).encode("utf-8")
+
+        replies = [TimeoutError("first timeout"), _Resp()]
+
+        def fake_urlopen(request, timeout=0):
+            item = replies.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(llm_client.time, "sleep"):
+            content = llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(content, "recovered")
+
+    def test_http_protocol_error_is_retried_and_reported(self):
+        calls = {"n": 0}
+
+        def fake_urlopen(request, timeout=0):
+            calls["n"] += 1
+            raise http.client.BadStatusLine("broken status line")
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(llm_client.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("LLM endpoint failed", str(ctx.exception))
+
+    def test_invalid_utf8_in_reply_is_replaced(self):
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return b'{"choices": [{"message": {"content": "ok \xff done"}}]}'
+
+        with mock.patch.object(llm_client.urllib.request, "urlopen", return_value=_Resp()):
+            content = llm_client.chat_completion(self._cfg(), "sys", "user")
+        self.assertEqual(content, "ok \ufffd done")
 
 
 class ReportUtilsModuleTests(unittest.TestCase):

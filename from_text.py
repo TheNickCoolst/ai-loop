@@ -95,7 +95,10 @@ def main():
         )
 
     out_dir = os.path.abspath(args.out) if args.out else os.path.join(HERE, "out", "text-" + slugify(args.description))
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit(f"cannot create output folder {out_dir}: {exc}") from exc
     with open(os.path.join(out_dir, "request.txt"), "w", encoding="utf-8") as handle:
         handle.write(args.description + "\n")
 
