@@ -10,7 +10,10 @@ Steps:
      Bad replies (no code) are retried. The result is OUT/start.py.
   2. loop.py runs the build, checks the mesh, renders 4 views and repairs the script
      until all checks pass or the loop stops. The description goes to every repair
-     prompt, so fixes keep the goal.
+     prompt, so fixes keep the goal. Every repair prompt also carries the measured
+     layout facts (on_ground, upright, connected, floating_parts with move hints).
+     With --judge-model the vision judge gets the same layout facts in its prompt,
+     so it does not guess ground contact, orientation or floating parts from the images.
 Output: OUT/start.py, OUT/round_N/, OUT/final.py, OUT/history.json, OUT/request.txt
 Exit code 0: a round passed all checks. Exit code 1: failed or stopped without success.
 """
@@ -33,6 +36,7 @@ GENERATE_PROMPT = """Write a Blender Python (bpy) build script that creates this
 Target size: the largest dimension should be about {target_size} m.
 The script must create at least one mesh object. No cameras, no lights.
 It should look like the description: right proportions, the main parts, simple materials.
+Layout rules: Z is up and the ground plane is Z = 0. The model must stand on the ground (lowest point z_min = 0), the right way up (tabletop/seat at the top, legs/feet at the bottom), and every part must touch the ground or a grounded part (no part floats in the air).
 Answer with one fenced ```python code block that contains the complete script and nothing else."""
 
 
@@ -96,6 +100,7 @@ def main():
 
     judge_model = args.judge_model or os.environ.get("BLENDER_AI_VISION_MODEL", "")
     judge_url = args.judge_url or os.environ.get("BLENDER_AI_VISION_URL", "") or cfg["url"]
+    judge_key = args.judge_key or os.environ.get("BLENDER_AI_VISION_KEY", "") or cfg["key"]
 
     print(f"Description: {args.description}")
     print(f"Model: {cfg['model']} ({cfg['url']})")
@@ -134,8 +139,8 @@ def main():
     if judge_model:
         cmd += ["--judge-url", judge_url, "--judge-model", judge_model,
                 "--min-score", str(args.min_score)]
-        if args.judge_key:
-            cmd += ["--judge-key", args.judge_key]
+        if judge_key:
+            cmd += ["--judge-key", judge_key]
     return subprocess.run(cmd).returncode
 
 
