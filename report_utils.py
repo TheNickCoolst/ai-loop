@@ -3,38 +3,51 @@
 import hashlib
 import json
 
+import cli_util
+
 
 def passed(report):
-    return bool(report.get("ok")) and not report.get("error") and all(
-        bool(value) for value in report.get("checks", {}).values()
-    )
+    """True only for a dict report with ok set, no error and non-empty passing checks."""
+    if not isinstance(report, dict):
+        return False
+    if not report.get("ok") or report.get("error"):
+        return False
+    checks = report.get("checks")
+    if not isinstance(checks, dict) or not checks:
+        return False
+    return all(bool(value) for value in checks.values())
 
 
 def signature(report):
-    raw = json.dumps({
-        "error": (report.get("error") or "").strip().splitlines()[-1:] or "",
+    if not isinstance(report, dict):
+        report = {}
+    error = report.get("error")
+    if isinstance(error, str):
+        error_tail = error.strip().splitlines()[-1:] or ""
+    elif error:
+        error_tail = [str(error)]
+    else:
+        error_tail = ""
+    layout = report.get("layout") if isinstance(report.get("layout"), dict) else {}
+    support = layout.get("support") if isinstance(layout.get("support"), dict) else {}
+    raw_floating = layout.get("floating_parts") if isinstance(layout.get("floating_parts"), list) else []
+    payload = {
+        "error": error_tail,
         "checks": report.get("checks", {}),
         "warnings": report.get("warnings", []),
         "dims": report.get("dimensions", []),
-        "layout": {
-            key: (report.get("layout") or {}).get(key) for key in ("z_min", "z_max", "on_ground")
-        },
-        "support_inverted": ((report.get("layout") or {}).get("support") or {}).get("inverted_support"),
+        "layout": {key: layout.get(key) for key in ("z_min", "z_max", "on_ground")},
+        "support_inverted": support.get("inverted_support"),
         "floating_parts": sorted(
-            item.get("name", "")
-            for item in ((report.get("layout") or {}).get("floating_parts") or [])
-            if isinstance(item, dict)
+            str(item.get("name", "")) for item in raw_floating if isinstance(item, dict)
         ),
-    }, sort_keys=True)
+    }
+    raw = json.dumps(cli_util._json_safe(payload), sort_keys=True, allow_nan=False, default=str)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 def _safe_number(value, default=0.0):
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if number == number and abs(number) != float("inf") else default
+    return cli_util.finite_number(value, default)
 
 
 def print_round(index, total, report, fix_desc=None, fix_reason=None, verdict=None, judge_ok=None, stream=None):
