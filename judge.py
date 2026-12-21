@@ -140,23 +140,35 @@ def _data_url(path):
 
 
 def parse_verdict(text):
-    """Find the JSON verdict in a model reply."""
+    """Find the JSON verdict in a model reply.
+
+    Tries JSONDecoder.raw_decode on every '{' in the text, so nested braces
+    (inside a "fix" or "problems" string, or in extra nested fields), markdown
+    code fences and text around the verdict do not cut the JSON short. The
+    last valid object that has a "matches" key wins.
+    """
     if not text:
         return None
-    candidates = re.findall(r"\{.*?\}", text, re.S)
-    for chunk in reversed(candidates):
+    decoder = json.JSONDecoder()
+    verdict = None
+    start = 0
+    while True:
+        pos = text.find("{", start)
+        if pos < 0:
+            break
+        start = pos + 1
         try:
-            data = json.loads(chunk)
+            data, _end = decoder.raw_decode(text, pos)
         except json.JSONDecodeError:
             continue
         if isinstance(data, dict) and "matches" in data:
-            return {
+            verdict = {
                 "matches": bool(data.get("matches")),
                 "score": data.get("score", 0),
                 "problems": [str(p) for p in (data.get("problems") or [])][:6],
                 "fix": str(data.get("fix") or ""),
             }
-    return None
+    return verdict
 
 
 def judge_renders(description, render_paths, url, model, key="", timeout=180, layout=None):
