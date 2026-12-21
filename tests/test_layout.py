@@ -550,3 +550,165 @@ class GroundLoopIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def floating_table_shells():
+    """Table whose top floats 0.20 m above the legs (legs stand on z = 0)."""
+    shells = [shell("Top", (-0.5, -0.5, 0.92), (0.5, 0.5, 0.98))]
+    for i, (x, y) in enumerate(((0.42, 0.42), (0.42, -0.42), (-0.42, 0.42), (-0.42, -0.42))):
+        shells.append(shell(f"Leg{i}", (x - 0.04, y - 0.04, 0.0), (x + 0.04, y + 0.04, 0.72)))
+    return shells
+
+
+def floating_handle_shells(gap=0.15):
+    """Mug body on the ground and a handle that hangs in the air beside it."""
+    body = shell("MugBody.0", (-0.45, -0.45, 0.0), (0.45, 0.45, 1.0))
+    x0 = 0.45 + gap
+    handle = shell("MugBody.1", (x0, -0.055, 0.4), (x0 + 0.63, 0.055, 0.7))
+    return [body, handle]
+
+
+class FloatingPartTests(unittest.TestCase):
+    def test_floating_tabletop_is_reported_with_down_hint(self):
+        shells = floating_table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["on_ground"])
+        self.assertFalse(layout["support"]["inverted_support"])
+        floating = layout["floating_parts"]
+        self.assertEqual(len(floating), 1)
+        item = floating[0]
+        self.assertEqual(item["name"], "Top")
+        self.assertEqual(item["parts"], ["Top"])
+        self.assertEqual(item["toward"], "Leg0")
+        self.assertAlmostEqual(item["gap"], 0.2, places=3)
+        self.assertEqual(item["axis"], "z")
+        self.assertEqual(item["direction"], "down")
+        self.assertEqual(item["move"], "move Top down by 0.200 m to touch Leg0")
+        self.assertTrue(layout["connectivity"]["evaluated"])
+        # the four legs stand apart under the floating top: 4 grounded parts + 1 floating part
+        self.assertEqual(layout["connectivity"]["components"], 5)
+        self.assertEqual(layout["connectivity"]["grounded_components"], 4)
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertTrue(any(w.startswith("floating_part: Top") for w in warnings))
+        self.assertTrue(any("move Top down by 0.200 m" in w for w in warnings))
+
+    def test_floating_handle_gets_sideways_hint(self):
+        shells = floating_handle_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["on_ground"])
+        self.assertFalse(layout["support"]["inverted_support"])
+        floating = layout["floating_parts"]
+        self.assertEqual(len(floating), 1)
+        item = floating[0]
+        self.assertEqual(item["name"], "MugBody.1")
+        self.assertEqual(item["axis"], "x")
+        self.assertEqual(item["direction"], "-x")
+        self.assertAlmostEqual(item["gap"], 0.15, places=3)
+        self.assertEqual(item["move"], "move MugBody.1 in -X by 0.150 m to touch MugBody.0")
+        warnings = geometry_diag.layout_warnings(layout)
+        self.assertTrue(any(w.startswith("floating_part: MugBody.1") for w in warnings))
+
+    def test_attached_handle_is_connected(self):
+        shells = [
+            shell("MugBody.0", (-0.45, -0.45, 0.0), (0.45, 0.45, 1.0)),
+            shell("MugBody.1", (0.285, -0.055, 0.205), (0.915, 0.055, 0.835)),
+        ]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertEqual(layout["floating_parts"], [])
+        self.assertEqual(layout["connectivity"]["components"], 1)
+        self.assertEqual(layout["connectivity"]["grounded_components"], 1)
+        self.assertFalse(any("floating_part" in w for w in geometry_diag.layout_warnings(layout)))
+
+    def test_standing_table_and_chair_are_connected(self):
+        for shells in (upright_table_shells(), chair_shells()):
+            lo, hi = bbox_of(shells)
+            layout = geometry_diag.diagnose(lo, hi, shells)
+            self.assertEqual(layout["floating_parts"], [])
+            self.assertEqual(layout["connectivity"]["components"], 1)
+
+    def test_small_gap_within_tolerance_counts_as_connected(self):
+        shells = table_shells(top_z=0.725, leg_z1=0.72)
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertEqual(layout["floating_parts"], [])
+
+    def test_gap_above_tolerance_is_floating(self):
+        # height 0.84 m -> contact tolerance max(0.01, 2% * 0.84) = 0.0168 m
+        shells = table_shells(top_z=0.78, leg_z1=0.72)  # gap 0.06 m
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertEqual(layout["connectivity"]["tolerance"], 0.0168)
+        self.assertEqual(len(layout["floating_parts"]), 1)
+        self.assertEqual(layout["floating_parts"][0]["name"], "Top")
+
+    def test_whole_floating_model_does_not_report_parts(self):
+        shells = [shell("Box", (-0.5, -0.5, 0.3), (0.5, 0.5, 0.8))]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        self.assertTrue(layout["floating"])
+        self.assertEqual(layout["floating_parts"], [])
+        self.assertEqual(layout["connectivity"]["grounded_components"], 0)
+
+    def test_chain_of_floating_parts_counts_as_one_component(self):
+        # top and a side part touch each other, both float above the legs
+        shells = floating_table_shells() + [shell("Bar", (0.5, -0.05, 0.92), (0.7, 0.05, 0.98))]
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        floating = layout["floating_parts"]
+        self.assertEqual(len(floating), 1)
+        self.assertEqual(floating[0]["parts"], ["Top", "Bar"])
+        self.assertEqual(floating[0]["name"], "Top, Bar")
+        self.assertIn("move Top, Bar down by 0.200 m", floating[0]["move"])
+
+
+class FloatingPromptTests(RepairPromptTests):
+    def _floating_report(self):
+        shells = floating_table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        return _report(layout=layout, checks={
+            "has_mesh": True, "watertight": True, "no_loose_vertices": True,
+            "on_ground": True, "upright": True, "connected": False,
+        })
+
+    def test_prompt_names_floating_part_and_move(self):
+        prompt = self._prompt(self._floating_report())
+        self.assertIn("BAD (floating_part)", prompt)
+        self.assertIn("Top: gap 0.2 m to Leg0", prompt)
+        self.assertIn("move Top down by 0.200 m to touch Leg0", prompt)
+        self.assertNotIn("Connectivity OK", prompt)
+
+    def test_connected_model_prompt_reports_connectivity_ok(self):
+        prompt = self._prompt(_report())
+        self.assertIn("Connectivity OK", prompt)
+        self.assertNotIn("BAD (floating_part)", prompt)
+
+
+class FloatingLoopTests(unittest.TestCase):
+    def test_signature_changes_with_floating_parts(self):
+        shells = floating_table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        report = _report(layout=layout)
+        ok_sig = loop.signature(_report())
+        floating_sig = loop.signature(report)
+        self.assertNotEqual(ok_sig, floating_sig)
+        self.assertEqual(loop.signature(report), floating_sig)
+        # a floating part changes the layout signature even with the same checks
+        same_checks = _report(layout=layout, checks=_report()["checks"])
+        self.assertNotEqual(loop.signature(same_checks), loop.signature(_report()))
+
+    def test_rules_fixer_cannot_fix_floating_tabletop(self):
+        shells = floating_table_shells()
+        lo, hi = bbox_of(shells)
+        layout = geometry_diag.diagnose(lo, hi, shells)
+        report = _report(layout=layout, checks={
+            "has_mesh": True, "watertight": True, "no_loose_vertices": True,
+            "on_ground": True, "upright": True, "connected": False,
+        })
+        new_text, reason = loop.rule_fix(SCRIPT, report, 1.0)
+        self.assertIsNone(new_text)
+        self.assertIn("no rule matches", reason)

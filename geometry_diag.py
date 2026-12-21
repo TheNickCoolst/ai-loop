@@ -8,6 +8,8 @@ Z is up. The ground plane is Z = 0. A model stands on the ground when its
 lowest point (z_min) is 0, up to a small tolerance.
 """
 
+import math
+
 DEFAULT_GROUND_TOL = 0.01
 DEFAULT_GROUND_TOL_RATIO = 0.02
 DEFAULT_MIN_OVERLAP_RATIO = 0.01
@@ -158,6 +160,151 @@ def diagnose_support(
     return result
 
 
+def boxes_touch(a, b, tol):
+    """True when two axis-aligned boxes touch or overlap within `tol` on every axis."""
+    for axis in range(3):
+        if float(a["bbox_min"][axis]) - tol > float(b["bbox_max"][axis]):
+            return False
+        if float(b["bbox_min"][axis]) - tol > float(a["bbox_max"][axis]):
+            return False
+    return True
+
+
+def _gap_vector(a, b):
+    """Signed gap from box a to box b per axis; a positive gap means b sits lower/left."""
+    gaps = []
+    for axis in range(3):
+        a_min = float(a["bbox_min"][axis])
+        a_max = float(a["bbox_max"][axis])
+        b_min = float(b["bbox_min"][axis])
+        b_max = float(b["bbox_max"][axis])
+        if a_min > b_max:
+            gaps.append(a_min - b_max)
+        elif b_min > a_max:
+            gaps.append(-(b_min - a_max))
+        else:
+            gaps.append(0.0)
+    return gaps
+
+
+def _move_phrase(name, direction, axis, gap, toward, vector):
+    """Short instruction how to move a floating part until it touches `toward`."""
+    if direction == "down":
+        return f"move {name} down by {gap:.3f} m to touch {toward}"
+    if direction == "up":
+        return f"move {name} up by {gap:.3f} m to touch {toward}"
+    if direction and direction[0] in "+-":
+        return f"move {name} in {direction.upper()} by {gap:.3f} m to touch {toward}"
+    steps = []
+    for idx, label in ((0, "X"), (1, "Y"), (2, "Z")):
+        value = float(vector[idx])
+        if value > 0.0:
+            steps.append(f"{value:.3f} m in -{label}")
+        elif value < 0.0:
+            steps.append(f"{abs(value):.3f} m in +{label}")
+    return f"move {name} closer to {toward} by " + ", ".join(steps)
+
+
+def diagnose_connectivity(shells, bbox_min, bbox_max, *, tolerance):
+    """Connected-components check between parts via bounding-box contact.
+
+    Two parts are connected when their bounding boxes touch or overlap within
+    `tolerance` on every axis. A component is grounded when one of its parts
+    reaches the ground plane (z_min <= tolerance). Every other component is a
+    floating_part with the gap and the move that makes it touch a grounded part.
+    When no part is grounded at all, the global `floating` flag already reports
+    it and this check stays quiet.
+    """
+    result = {
+        "evaluated": False,
+        "tolerance": _r(tolerance),
+        "components": 0,
+        "grounded_components": 0,
+        "floating_parts": [],
+    }
+    count = len(shells)
+    if count == 0:
+        return result
+    tol = float(tolerance)
+    parent = list(range(count))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i, j):
+        root_i, root_j = find(i), find(j)
+        if root_i != root_j:
+            parent[root_j] = root_i
+
+    for i in range(count):
+        for j in range(i + 1, count):
+            if boxes_touch(shells[i], shells[j], tol):
+                union(i, j)
+    groups = {}
+    for i in range(count):
+        groups.setdefault(find(i), []).append(i)
+
+    grounded_groups = []
+    floating_groups = []
+    for indices in groups.values():
+        if any(float(shells[i]["bbox_min"][2]) <= tol for i in indices):
+            grounded_groups.append(indices)
+        else:
+            floating_groups.append(indices)
+    result["evaluated"] = True
+    result["components"] = len(groups)
+    result["grounded_components"] = len(grounded_groups)
+    if not grounded_groups:
+        return result
+
+    grounded_indices = [i for indices in grounded_groups for i in indices]
+    floating_parts = []
+    for indices in floating_groups:
+        part_names = [str(shells[i].get("name", f"part{i}")) for i in indices]
+        name = ", ".join(part_names)
+        comp_min = [min(float(shells[i]["bbox_min"][axis]) for i in indices) for axis in range(3)]
+        comp_max = [max(float(shells[i]["bbox_max"][axis]) for i in indices) for axis in range(3)]
+        comp = {"bbox_min": comp_min, "bbox_max": comp_max}
+        best = None
+        for other_index in grounded_indices:
+            other = shells[other_index]
+            vector = _gap_vector(comp, other)
+            distance = math.sqrt(sum(value * value for value in vector))
+            if best is None or distance < best[0] - 1e-9:
+                best = (distance, vector, str(other.get("name", f"part{other_index}")))
+        distance, vector, toward = best
+        nonzero = [axis for axis in range(3) if abs(vector[axis]) > 1e-9]
+        axis = None
+        direction = None
+        gap = distance
+        if len(nonzero) == 1:
+            idx = nonzero[0]
+            axis = "xyz"[idx]
+            gap = abs(vector[idx])
+            sign = "+" if vector[idx] > 0.0 else "-"
+            if idx == 2:
+                direction = "down" if vector[idx] > 0.0 else "up"
+            else:
+                direction = ("-" if sign == "+" else "+") + axis
+        move = _move_phrase(name, direction, axis, gap, toward, vector)
+        floating_parts.append({
+            "parts": part_names,
+            "name": name,
+            "toward": toward,
+            "gap": _r(gap),
+            "gap_vector": [_r(value) for value in vector],
+            "axis": axis,
+            "direction": direction,
+            "move": move,
+        })
+    floating_parts.sort(key=lambda item: item["gap"], reverse=True)
+    result["floating_parts"] = floating_parts
+    return result
+
+
 def diagnose(
     bbox_min,
     bbox_max,
@@ -180,6 +327,14 @@ def diagnose(
             "ground_gap": 0.0,
             "overlaps": [],
             "support": diagnose_support(shells, bbox_min, bbox_max),
+            "connectivity": {
+                "evaluated": False,
+                "tolerance": _r(ground_tol),
+                "components": 0,
+                "grounded_components": 0,
+                "floating_parts": [],
+            },
+            "floating_parts": [],
             "shells": [],
         }
 
@@ -200,6 +355,7 @@ def diagnose(
             "bbox_max": [_r(v) for v in mx],
         })
 
+    connectivity = diagnose_connectivity(shells, bbox_min, bbox_max, tolerance=tolerance)
     return {
         "z_min": _r(z_min),
         "z_max": _r(z_max),
@@ -211,6 +367,8 @@ def diagnose(
         "ground_gap": _r(z_min),
         "overlaps": find_overlaps(shells),
         "support": diagnose_support(shells, bbox_min, bbox_max),
+        "connectivity": connectivity,
+        "floating_parts": connectivity["floating_parts"],
         "shells": listed,
     }
 
@@ -243,6 +401,11 @@ def layout_warnings(
             f"has {support.get('bottom_area')} m^2 footprint area ({support.get('bottom_parts')} parts), "
             f"the highest part only {support.get('top_area')} m^2 ({support.get('top_parts')} parts). "
             "The big flat part (tabletop, seat) must be at the top, the small legs/feet at the bottom"
+        )
+    for item in layout.get("floating_parts") or []:
+        warnings.append(
+            f"floating_part: {item.get('name')} touches neither the ground nor a grounded part "
+            f"(gap {item.get('gap')} m to {item.get('toward')}): {item.get('move')}"
         )
     for item in layout.get("overlaps") or []:
         if (
